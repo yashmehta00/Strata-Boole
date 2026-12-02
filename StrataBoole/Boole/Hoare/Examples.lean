@@ -8,11 +8,10 @@ module
 import all StrataBoole.Boole.Hoare.Certificate
 import all StrataBoole.Boole.Hoare.Compile
 import all StrataBoole.Boole.Hoare.Rules
-import all StrataBoole.Boole.Interpretation.Legacy.Runtime
-import all StrataBoole.Boole.Interpretation.Runtime
-import all StrataBoole.Boole.Interpretation.Legacy.Interp
-import all StrataBoole.Boole.Interpretation.Source
-import all StrataBoole.Boole.Interpretation.Types
+import all StrataBoole.Boole.Hoare.Expressions
+import all StrataBoole.Boole.Hoare.State
+import all StrataBoole.Boole.Hoare.Source
+import all StrataBoole.Boole.Semantics.Values
 import all StrataDDM.AST
 import StrataDDM.Integration.Lean.HashCommands
 import StrataBoole.Boole.Hoare.Reflect
@@ -20,10 +19,13 @@ meta import StrataBoole.Boole.Hoare.Reflect
 meta import StrataBoole.Grammar
 
 namespace Strata.Boole.Hoare.Examples
+open Strata.Boole.Semantics
+
+open scoped Std.WP
 
 set_option maxRecDepth 4096
 set_option maxHeartbeats 4000000
-set_option mvcgen.warning false
+set_option experimental.vcgen true
 
 def maximum :=
 #strata
@@ -275,10 +277,10 @@ procedure callee() { };
 procedure caller() { call callee(); };
 #end
 
-#guard !(prepareSource (boole% inputWrite) "invalid").isOk
-#guard !(prepareSource (boole% outputRequires) "invalid").isOk
-#guard !(prepareSource (boole% oldRequires) "invalid").isOk
-#guard !(prepareSource (boole% callProgram) "caller").isOk
-#guard !(prepareSource (boole% maximum) "missing").isOk
+example : (prepareSource (boole% inputWrite) "invalid").isOk = false := by cbv
+example : (prepareSource (boole% outputRequires) "invalid").isOk = false := by cbv
+example : (prepareSource (boole% oldRequires) "invalid").isOk = false := by cbv
+example : (prepareSource (boole% callProgram) "caller").isOk = false := by cbv
+example : (prepareSource (boole% maximum) "missing").isOk = false := by cbv
 
 end Strata.Boole.Hoare.Examples

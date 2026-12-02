@@ -57,6 +57,7 @@ def find_max (nums : Array (BitVec 32)) : ND (BitVec 32) := do
     (nums[0]!, 1)
   return s.1
 
+set_option maxHeartbeats 1000000 in
 theorem find_max_spec (nums : Array (BitVec 32)) :
     ⦃⌜nums.size > 0 ∧ (nums.size : Int) ≤ 18446744073709551615⌝⦄
     find_max nums

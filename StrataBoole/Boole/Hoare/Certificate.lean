@@ -5,26 +5,30 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 module
 
 public import StrataBoole.Boole.Hoare.Compile
+import all StrataBoole.Boole.Hoare.Expressions
+import all StrataBoole.Boole.Hoare.State
+import all StrataBoole.Boole.Hoare.Source
+import all StrataBoole.Boole.Semantics.Values
 import all StrataBoole.Boole.Hoare.Compile
 import all StrataBoole.Boole.Hoare.Rules
-import all StrataBoole.Boole.Interpretation.Legacy.Runtime
-import all StrataBoole.Boole.Interpretation.Runtime
-import all StrataBoole.Boole.Interpretation.Types
 public meta import Lean
 
 /-! Procedure certificates and the adapter to Lean's `vcgen`. -/
 
 public section
 namespace Strata.Boole.Hoare
+open Strata.Boole.Semantics
+
+open scoped Std.WP
 
 open StrataDDM
 
 structure Prepared where
-  globals : List Binding
+  globals : List VarDecl
   procedure : Procedure
 
-def prepare (source : Boole.Program) (names : GlobalContext) (name : String) :
-    Except InterpError Prepared := do
+noncomputable def prepare (source : Boole.Program) (names : GlobalContext) (name : String) :
+    Except CompileError Prepared := do
   let program ← compile source names
   let some proc := program.findProcedure name
     | throw ⟨default, s!"Unknown procedure '{name}'"⟩
@@ -35,15 +39,15 @@ structure Source where
   ast : Boole.Program
   names : GlobalContext
 
-def prepareSource (source : Source) (name : String) : Except InterpError Prepared :=
+noncomputable def prepareSource (source : Source) (name : String) : Except CompileError Prepared :=
   prepare source.ast source.names name
 
 /-- Quantify over the native carrier of each declared slot in order. -/
-def forValues (bindings : List Binding) (post : List Value → Prop) : Prop :=
+def forValues (bindings : List VarDecl) (post : List Value → Prop) : Prop :=
   match bindings with
   | [] => post []
   | binding :: rest =>
-    ∀ value : binding.sort.denote,
+    ∀ value : binding.sort.Carrier,
       forValues rest (fun values => post (⟨binding.sort, value⟩ :: values))
 
 def Prepared.entryState (p : Prepared) (globals arguments outputs : List Value) : State :=
@@ -61,7 +65,7 @@ def Prepared.Valid (p : Prepared) : Prop :=
     clausesHold p.procedure.contract.requires entry →
     Triple (fun state => state = entry) p.procedure.body p.postcondition
 
-private theorem forValues_apply {bindings : List Binding} {values : List Value}
+private theorem forValues_apply {bindings : List VarDecl} {values : List Value}
     {post : List Value → Prop} (all : forValues bindings post)
     (matching : valuesMatch bindings values = true) : post values := by
   induction bindings generalizing values post with
@@ -96,7 +100,7 @@ theorem Prepared.Valid.atEntry {p : Prepared} (valid : p.Valid)
   have withOutputs := forValues_apply withArguments outputTypes
   exact (withOutputs requires).le_wp _ rfl
 
-@[cbv_opaque] private def checked : Except InterpError Prepared → Prop
+@[cbv_opaque] private def checked : Except CompileError Prepared → Prop
   | .ok p => p.Valid
   | .error _ => False
 
@@ -130,7 +134,7 @@ elab "boole_prepare" : tactic => do
     if result.isAppOf ``Except.error then
       let error := result.appArg!
       let message ← Meta.withTransparency .all
-        (Meta.whnf (mkApp (mkConst ``InterpError.message) error))
+        (Meta.whnf (mkApp (mkConst ``CompileError.message) error))
       throwError "Boole Hoare checking failed: {message}"
     unless result.isAppOf ``Except.ok do
       throwError "could not specialize the Boole AST; provide a concrete source and procedure name"
@@ -156,10 +160,10 @@ macro "boole_lift" location:location : tactic => `(tactic|
       withChanges, test, clausesHold, Holds, binary, binaryValue_int, binaryValue_bool,
       binaryValue_nat, binaryValue_bitvec, binaryValue_real, binaryValue_string,
       Prepared.entryState, Prepared.postcondition, initialState, bindValues, Expression.read,
-      Expression.old, Expression.unary,
+      Expression.old, Expression.unary, Expression.realConstant, decimal_toRat, fraction_decode, Rat.cast_def,
       Expression.conditional, State.lookup, State.update, Store.lookup, Store.update,
       Store.restrict, Value.int, Value.bool, Value.nat, Value.bitvec, Value.string, Value.real,
-      ValueType.denote, bind, pure, Except.instMonad, Except.bind, Except.pure] $location:location)
+      ValueType.Carrier, bind, pure, Except.instMonad, Except.bind, Except.pure] $location:location)
 
 macro "boole_lift" : tactic => `(tactic| boole_lift at *)
 
@@ -168,7 +172,7 @@ macro "boole_vcgen" : tactic => `(tactic| (
   boole_prepare
   simp only [Prepared.Valid, forValues]
   repeat intro
-  vcgen
+  open scoped Std.WP in vcgen
   all_goals try subst_vars
   all_goals boole_lift
   boole_label

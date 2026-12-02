@@ -5,18 +5,33 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 module
 
 public import StrataBoole.Boole.Hoare.Rules
-import all StrataBoole.Boole.Interpretation.Legacy.Interp
-import all StrataBoole.Boole.Interpretation.Source
-import all StrataBoole.Boole.Interpretation.Legacy.Runtime
-import all StrataBoole.Boole.Interpretation.Runtime
+import all StrataDDM.Util.DecimalRat
+import all Strata.Languages.Core.DDMTransform.FracLit
+import all StrataBoole.Boole.Hoare.Expressions
+import all StrataBoole.Boole.Hoare.State
+import all StrataBoole.Boole.Hoare.Source
+import all StrataBoole.Boole.Semantics.Values
 
 /-! Compile Boole statements to predicate transformers. Track writes alongside
 the transformer to determine which variables a loop can change. -/
 
 public section
 namespace Strata.Boole.Hoare
+open Strata.Boole.Semantics
 
 open StrataDDM
+
+-- Publish reduction rules for the exact syntax decoders; their implementation
+-- bodies are hidden by the upstream module boundary in importing proof files.
+@[cbv_eval] private theorem decimal_toRat (d : StrataDDM.Decimal) :
+    d.toRat = if d.exponent < 0 then mkRat d.mantissa (10 ^ d.exponent.natAbs)
+      else Rat.ofInt (d.mantissa * 10 ^ d.exponent.natAbs) := rfl
+
+@[cbv_eval] private theorem fraction_decode (num den : Nat) :
+    Core.FracLit.fracDecode num den = mkRat (Int.ofNat num) den := rfl
+
+noncomputable section
+
 
 private def scalar : ValueType → Bool
   | .bool | .int | .nat | .real | .string | .bitvec _ => true
@@ -31,14 +46,14 @@ private structure TypedExpr where
   eval : Expression
 
 private def TypedExpr.expect (e : TypedExpr) (sort : ValueType) (range : SourceRange) :
-    InterpM Expression :=
+    CompileM Expression :=
   if e.sort == sort then pure e.eval
   else reject range s!"Expected {repr sort}, got {repr e.sort}"
 
 private def literal (value : Value) : TypedExpr := ⟨value.sort, fun _ => .ok value⟩
 
 def binaryValue (op : BinaryOp) (left right : Value) : Except RuntimeError Value :=
-  Expression.binaryWith (fun a b => match a.equal? b with
+  Expression.binaryWith (fun a b => match scalarEqual? a b with
     | some result => .ok result
     | none => .error .wrongType) op (fun _ => .ok left) (fun _ => .ok right) {}
 
@@ -87,16 +102,16 @@ private theorem binaryValue_bitvec (op : BinaryOp) (width : Nat) (a b : BitVec w
     | .eq => .ok (.bool (decide (a = b)))
     | .ne => .ok (.bool (!(decide (a = b))))
     | _ => .error .wrongType := by
-  cases op <;> simp [binaryValue, Expression.binaryWith, Expression.atType, Value.equal?,
+  cases op <;> simp [binaryValue, Expression.binaryWith, Expression.atType, scalarEqual?,
     bind, pure, Except.bind, Except.pure, Value.bitvec] <;> rfl
 
-private theorem binaryValue_real (op : BinaryOp) (a b : Rat) :
+private theorem binaryValue_real (op : BinaryOp) (a b : _root_.Real) :
     binaryValue op ⟨.real, a⟩ ⟨.real, b⟩ = match op with
     | .add => .ok (.real (a + b)) | .sub => .ok (.real (a - b)) | .mul => .ok (.real (a * b))
-    | .div => .ok (.real (a / b))
+    | .div => if b = 0 then .error .divisionByZero else .ok (.real (a / b))
     | .lt => .ok (.bool (decide (a < b))) | .le => .ok (.bool (decide (a ≤ b)))
     | .gt => .ok (.bool (decide (b < a))) | .ge => .ok (.bool (decide (b ≤ a)))
-    | .eq => .ok (.bool (a == b)) | .ne => .ok (.bool (!(a == b)))
+    | .eq => .ok (.bool (decide (a = b))) | .ne => .ok (.bool (!(decide (a = b))))
     | _ => .error .wrongType := by
   cases op <;> rfl
 
@@ -107,7 +122,7 @@ private theorem binaryValue_string (op : BinaryOp) (a b : String) :
   cases op <;> rfl
 
 private def typedBinary (range : SourceRange) (op : BinaryOp) (result operand : ValueType)
-    (a b : TypedExpr) : InterpM TypedExpr := do
+    (a b : TypedExpr) : CompileM TypedExpr := do
   return ⟨result, binary op (← a.expect operand range) (← b.expect operand range)⟩
 
 private structure ReadContext where
@@ -116,7 +131,7 @@ private structure ReadContext where
   old : Bool := false
 
 private def read (range : SourceRange) (context : ReadContext) (slot : Variable)
-    (binding : Binding) : InterpM TypedExpr := do
+    (binding : VarDecl) : CompileM TypedExpr := do
   match slot with
   | .local _ =>
     if (context.requiresOutputs.getD []).contains binding.name then
@@ -127,8 +142,12 @@ private def read (range : SourceRange) (context : ReadContext) (slot : Variable)
   let eval := Expression.read slot
   return ⟨binding.sort, if context.old then Expression.old eval else eval⟩
 
-private def expr (e : Boole.Expr) (context : ReadContext := {}) : InterpM TypedExpr := do
+private def expr (e : Boole.Expr) (context : ReadContext := {}) : CompileM TypedExpr := do
   match e with
+  | .realLit _ d => return ⟨.real, Expression.realConstant (StrataDDM.Decimal.toRat d.val)⟩
+  | .fracLit range numerator denominator =>
+    if denominator.val == 0 then reject range "fracLit: denominator must be non-zero"
+    return ⟨.real, Expression.realConstant (Core.FracLit.fracDecode numerator.val denominator.val)⟩
   | .natToInt _ n => return literal (.int n.val)
   | .strLit _ s => return literal (.string s.val)
   | .btrue _ => return literal (.bool true)
@@ -171,6 +190,10 @@ private def expr (e : Boole.Expr) (context : ReadContext := {}) : InterpM TypedE
     unless op == .eq || op == .ne || numeric sort do
       reject range s!"Arithmetic is unsupported at {repr sort}"
     typedBinary range op result sort (← expr a context) (← expr b context)
+  | .div_expr range ty a b =>
+    let sort ← sourceSort ty
+    unless sort == .real do reject range "Only real infix division is supported by Hoare verification"
+    typedBinary range .div .real .real (← expr a context) (← expr b context)
   | .and range a b | .or range a b | .implies range a b | .equiv range a b =>
     let op := match e with
       | .and .. => BinaryOp.and | .or .. => .or | .implies .. => .implies | _ => .iff
@@ -194,6 +217,18 @@ private def expr (e : Boole.Expr) (context : ReadContext := {}) : InterpM TypedE
       (← (← expr guard context).expect .bool range)
       (← (← expr yes context).expect sort range)
       (← (← expr no context).expect sort range)⟩
+  | .unaryArithReal range (.real_neg _) a =>
+    return ⟨.real, Expression.unary .neg (← (← expr a context).expect .real range)⟩
+  | .binaryArithBasicReal range f a b =>
+    let op := match f with
+      | .real_add _ => BinaryOp.add | .real_sub _ => .sub | .real_mul _ => .mul
+    typedBinary range op .real .real (← expr a context) (← expr b context)
+  | .binaryArithDivModReal range (.real_div _) a b =>
+    typedBinary range .div .real .real (← expr a context) (← expr b context)
+  | .binaryCmpBaseReal range f a b =>
+    let op := match f with
+      | .real_le _ => BinaryOp.le | .real_lt _ => .lt | .real_ge _ => .ge | .real_gt _ => .gt
+    typedBinary range op .bool .real (← expr a context) (← expr b context)
   | .old range ty e =>
     let sort ← sourceSort ty
     return ⟨sort, ← (← expr e { context with old := true }).expect sort range⟩
@@ -201,14 +236,14 @@ private def expr (e : Boole.Expr) (context : ReadContext := {}) : InterpM TypedE
 termination_by sizeOf e
 
 private def boolean (range : SourceRange) (e : Boole.Expr) (context : ReadContext := {}) :
-    InterpM Expression := do
+    CompileM Expression := do
   (← expr e context).expect .bool range
 
-private def guardExpr : BooleDDM.ExprOrNondet SourceRange → InterpM (Option Expression)
+private def guardExpr : BooleDDM.ExprOrNondet SourceRange → CompileM (Option Expression)
   | .condDet range e => some <$> boolean range e
   | .condNondet _ => pure none
 
-private def measureExpr : Option (BooleDDM.Measure SourceRange) → InterpM (Option Expression)
+private def measureExpr : Option (BooleDDM.Measure SourceRange) → CompileM (Option Expression)
   | none => pure none
   | some (.measure_mk range e) => do return some (← (← expr e).expect .int range)
 
@@ -218,7 +253,7 @@ private def measureExpr : Option (BooleDDM.Measure SourceRange) → InterpM (Opt
   | [] => True
   | c :: rest => Obligation c.label (Holds c.condition s) ∧ clausesHold rest s
 
-private def invariants : BooleDDM.Invariants SourceRange → InterpM (List (Clause Expression))
+private def invariants : BooleDDM.Invariants SourceRange → CompileM (List (Clause Expression))
   | .nilInvariants _ => pure []
   | .consInvariants range label e rest => do
     return ⟨sourceLabel range label.val, false, ← boolean range e⟩ :: (← invariants rest)
@@ -233,13 +268,13 @@ private def Compiled.seq (first second : Compiled) : Compiled :=
   ⟨first.command.seq second.command, (first.writes ++ second.writes).eraseDups⟩
 
 private def writable (readOnly : List String) (range : SourceRange) (name : String) :
-    InterpM (Variable × ValueType) := do
+    CompileM (Variable × ValueType) := do
   if readOnly.contains name then reject range s!"Input '{name}' is read-only"
   resolveVariable range name true
 
 mutual
   private def stmt (s : BooleDDM.Statement SourceRange) (readOnly : List String) :
-      InterpM Compiled := do
+      CompileM Compiled := do
     match s with
     | .initStatement range _ ty name e =>
       let rhs ← expr e
@@ -249,7 +284,7 @@ mutual
       let mut command := Transformer.skip
       for .bind_mk _ name _ ty in bindings declarations do
         let binding ← addLocal range name.val ty
-        let init := Transformer.arbitrary fun (value : binding.sort.denote) =>
+        let init := Transformer.arbitrary fun (value : binding.sort.Carrier) =>
           .step (Transformer.initState binding (fun _ => .ok ⟨binding.sort, value⟩))
         command := command.seq init
       return ⟨command, []⟩
@@ -259,7 +294,7 @@ mutual
       return ⟨.step (Transformer.assignState target.1 rhs), [target]⟩
     | .havoc_statement range _ name =>
       let target ← writable readOnly range name.val
-      let command := Transformer.arbitrary fun (value : target.2.denote) =>
+      let command := Transformer.arbitrary fun (value : target.2.Carrier) =>
         .step (Transformer.assignState target.1 (fun _ => .ok ⟨target.2, value⟩))
       return ⟨command, [target]⟩
     | .assert range annotations label e =>
@@ -288,6 +323,7 @@ mutual
         modify fun scope => { scope with labels := name.val :: scope.labels }
         block body readOnly
       return { compiled with command := .block name.val compiled.command }
+    | .call_statement range .. => reject range "Procedure calls are unsupported by Hoare verification"
     | .exit_statement range _ name =>
       unless (← get).labels.contains name.val do reject range s!"Unbound exit label '{name.val}'"
       return ⟨.exit name.val, []⟩
@@ -295,16 +331,18 @@ mutual
   termination_by sizeOf s
 
   private def stmts (ss : List (BooleDDM.Statement SourceRange)) (readOnly : List String) :
-      InterpM Compiled := do
+      CompileM Compiled := do
     match ss with
     | [] => return { command := .skip }
     | [s] => stmt s readOnly
-    | s :: rest =>
+    -- Keep the patterns disjoint: `cbv` cannot discharge the overlap condition
+    -- generated by a catch-all `s :: rest` after the singleton case.
+    | s :: next :: rest =>
       let first ← stmt s readOnly
-      return first.seq (← stmts rest readOnly)
+      return first.seq (← stmts (next :: rest) readOnly)
   termination_by sizeOf ss
 
-  private def block (b : BooleDDM.Block SourceRange) (readOnly : List String) : InterpM Compiled :=
+  private def block (b : BooleDDM.Block SourceRange) (readOnly : List String) : CompileM Compiled :=
     withScope do
       let outer := (← get).locals
       match b with
@@ -321,8 +359,8 @@ mutual
     omega
 end
 
-private def contract (specification : Option (BooleDDM.Spec SourceRange)) (outputs : List Binding) :
-    InterpM (Contract Expression) := do
+private def contract (specification : Option (BooleDDM.Spec SourceRange)) (outputs : List VarDecl) :
+    CompileM (Contract Expression) := do
   let some (.spec_mk _ elements) := specification | return {}
   let mut modifies := []
   for element in elements.val do
@@ -337,7 +375,7 @@ private def contract (specification : Option (BooleDDM.Spec SourceRange)) (outpu
   for element in elements.val do
     match element with
     | .requires_spec range label free e =>
-      let condition ← boolean range e { requiresOutputs := some (outputs.map Binding.name) }
+      let condition ← boolean range e { requiresOutputs := some (outputs.map VarDecl.name) }
       result := { result with requires := result.requires ++
         [⟨sourceLabel range label.val, free.val.isSome, condition⟩] }
     | .ensures_spec range label free e =>
@@ -347,14 +385,14 @@ private def contract (specification : Option (BooleDDM.Spec SourceRange)) (outpu
     | .modifies_spec .. => pure ()
   return result
 
-abbrev Procedure := InterpProcedure Expression Transformer
-abbrev CompiledProgram := InterpProgram Expression Transformer
+abbrev Procedure := ProcedureData Expression Transformer
+abbrev CompiledProgram := ProgramData Expression Transformer
 
 private def procedure (range : SourceRange) (name : String)
     (types : Option (BooleDDM.TypeArgs SourceRange)) (inputs : BooleDDM.Bindings SourceRange)
     (outputs : Option (BooleDDM.MonoDeclList SourceRange))
     (specification : Option (BooleDDM.Spec SourceRange))
-    (body : Option (BooleDDM.Block SourceRange)) : InterpM Procedure :=
+    (body : Option (BooleDDM.Block SourceRange)) : CompileM Procedure :=
   withScope do
     if types.isSome then reject range "Polymorphic procedures are unsupported by Hoare verification"
     let entry ← get
@@ -366,14 +404,14 @@ private def procedure (range : SourceRange) (name : String)
       locals := entry.locals ++ ins ++ outs
       modifies := specs.modifies
       labels := [name] }
-    let compiled ← block body (ins.map Binding.name)
+    let compiled ← block body (ins.map VarDecl.name)
     return ⟨name, ins, outs, specs, .block name compiled.command⟩
 
 private def declaration (compiled : List Procedure) :
-    BooleDDM.Command SourceRange → InterpM (List Procedure)
+    BooleDDM.Command SourceRange → CompileM (List Procedure)
   | .command_var range (.bind_mk _ name _ ty) => do
     unless compiled.isEmpty do reject range "Declare globals before procedures"
-    let binding : Binding := ⟨name.val, ← sourceSort ty⟩
+    let binding : VarDecl := ⟨name.val, ← sourceSort ty⟩
     fresh range binding
     modify fun scope => { scope with globals := scope.globals ++ [binding] }
     return compiled
@@ -381,7 +419,8 @@ private def declaration (compiled : List Procedure) :
     if decreases.val.isSome then reject range "Procedure decreases is unsupported by Hoare verification"
     if compiled.any (·.name == name.val) then reject range "Duplicate procedure name"
     return compiled ++ [← procedure range name.val types.val inputs outputs.val specs.val body.val]
-  | .command_procedure range annotations name types inputs specs body => do
+  | .command_procedure range annotations name types inputs specs opaqueMark body => do
+    if opaqueMark.val.isSome then reject range "Opaque procedures are unsupported by Hoare verification"
     if annotations.val.isSome then
       reject range "Procedure metadata is unsupported by Hoare verification"
     if compiled.any (·.name == name.val) then reject range "Duplicate procedure name"
@@ -389,7 +428,7 @@ private def declaration (compiled : List Procedure) :
   | command => reject default s!"Unsupported Hoare declaration: {repr command}"
 
 private def declarations (commands : List (BooleDDM.Command SourceRange))
-    (compiled : List Procedure) : InterpM (List Procedure) :=
+    (compiled : List Procedure) : CompileM (List Procedure) :=
   match commands with
   | [] => pure compiled
   | command :: rest => do
@@ -397,11 +436,13 @@ private def declarations (commands : List (BooleDDM.Command SourceRange))
 
 /-- Construct procedure transformers from Boole syntax and its own name context. -/
 def compile (source : Boole.Program) (names : GlobalContext) :
-    Except InterpError CompiledProgram :=
-  let action : InterpM CompiledProgram := do
+    Except CompileError CompiledProgram :=
+  let action : CompileM CompiledProgram := do
     let .prog _ commands := source
     let procedures ← declarations commands.val.toList []
     return ⟨(← get).globals, procedures⟩
   action.run' { names, supportsType := scalar }
+
+end
 
 end Strata.Boole.Hoare

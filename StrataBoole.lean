@@ -7,7 +7,7 @@ module
 
 public import StrataBoole.Boole
 public import StrataBoole.Verify
-public import StrataBoole.HoareLift
+public import StrataBoole.Boole.Hoare.Reflect
 
 /-! ## Strata Boole Public Interface
 
@@ -30,11 +30,12 @@ dialect of Strata.
   `Strata.BooleNat.prepend`.  The implementation is `natCorePreamble` in
   `StrataBoole/Verify.lean`; nothing imports this module.  `lake build StrataBoole.Nat`.
 
-### `import StrataBoole.Shallow.Layer`
+### Boole Hoare certificates
 
-A shallow-embedding prototype on `Std.Do`: the `ND` monad with `havoc`,
-`assume`, `assert` and `whileInv`, each with its `@[spec]` rule for `mvcgen`.
-The Hoare-logic route in `docs/HoareLogic.md` does not build on it.
+`StrataBoole.Boole.Hoare.Reflect` provides `boole%`, `VerifiedSource` and
+`boole_vcgen` over the independent Boole predicate transformers. Their connection
+to the planned SOS is a pending soundness proof; the old direct Core-triple
+bridge has been removed. See `StrataBoole/Boole/Hoare/Hoare.md`.
 
 ### `import StrataBoole.MetaVerifier`
 

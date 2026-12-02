@@ -14,6 +14,7 @@ import StrataBooleTest.demo
 import StrataBooleTest.deterministic
 import StrataBooleTest.find_max
 import StrataBooleTest.find_max_verus
+import StrataBooleTest.for_loop_init
 import StrataBooleTest.format_program
 import StrataBooleTest.function_definitions
 import StrataBooleTest.nat_native
@@ -28,6 +29,7 @@ import StrataBooleTest.grammar_extensions
 import StrataBooleTest.insertion_sort
 import StrataBooleTest.loop_simple
 import StrataBooleTest.procedure_signatures
+import StrataBooleTest.real_lowering
 import StrataBooleTest.quicksort
 import StrataBooleTest.square_matrix_multiply
 import StrataBooleTest.stack_array_based
@@ -63,7 +65,13 @@ import StrataBooleTest.FeatureRequests.seq_empty_literal
 import StrataBooleTest.FeatureRequests.sha256_compact_indexed
 import StrataBooleTest.CoreTests.DefineFunRecTests
 import StrataBooleTest.shallow_find_max
-import StrataBooleTest.hoare_max2
-import StrataBooleTest.hoare_compatibility
 import StrataBooleTest.generic_datatypes
-import StrataBooleTest.tagless
+import StrataBooleTest.option_native
+import StrataBooleTest.pair_native
+import StrataBooleTest.option_pair_detection
+import StrataBooleTest.match_expr
+import StrataBooleTest.matches_expr
+import StrataBooleTest.variable_bind_test_getbvarexpr
+import StrataBooleTest.hoare
+import StrataBooleTest.hoare_reals
+import StrataBooleTest.sos_values

@@ -15,6 +15,8 @@ public import Strata.DL.Lambda.LExpr
 import Strata.DL.Lambda.LExprWF
 public import Strata.DL.Imperative.Stmt
 import Strata.Util.Tactics
+import StrataDDM.Util.DecimalRat
+import Strata.Languages.Core.DDMTransform.FracLit
 
 public section
 
@@ -22,6 +24,9 @@ namespace Strata.Boole
 
 open StrataDDM
 open Lambda
+
+/-- Location of the Core expressions this translation builds. -/
+abbrev booleLoc : ExprSourceLoc := ExprSourceLoc.synthesized "boole"
 
 /-- Translation state for lowering a Boole program to Core.
 
@@ -54,6 +59,7 @@ structure TranslateState where
       `getFVarIsOp` as the `command_var` carve-out for op-vs-var
       classification. -/
   globalVarTypes : Std.HashMap String Lambda.LMonoTy := {}
+  ctorTypes : Std.HashMap String (Lambda.LDatatype Unit) := {}
 
 abbrev TranslateM := StateT TranslateState (Except Message)
 
@@ -93,7 +99,7 @@ private def withTypeBVars (xs : List String) (k : TranslateM α) : TranslateM α
 
 private def withBVars (xs : List String) (k : TranslateM α) : TranslateM α := do
   let old := (← get).bvars
-  let fresh := xs.toArray.map (fun n => (.fvar () (mkIdent n) none : Core.Expression.Expr))
+  let fresh := xs.toArray.map (fun n => (.fvar booleLoc (mkIdent n) none : Core.Expression.Expr))
   modify fun s => { s with bvars := old ++ fresh }
   try
     let out ← k
@@ -183,9 +189,11 @@ private theorem getFVarIsOp_spec (st : TranslateState) (m : SourceRange) (i : Na
 private def getBVarExpr (m : SourceRange) (i : Nat) : TranslateM Core.Expression.Expr := do
   let xs := (← get).bvars
   if i < xs.size then
+    let binders := (xs.extract (xs.size - i) xs.size).foldl
+      (fun n e => match e with | .bvar _ _ => n + 1 | _ => n) 0
     match xs[(xs.size - i - 1)]? with
-    | some (.bvar _ _) => return (.bvar () i)
-    | some e => return e
+    | some (.bvar _ _) => return (.bvar booleLoc binders)
+    | some e => return Lambda.LExpr.liftBVars binders e
     | none => throwAt m s!"Unknown bound variable with index {i}"
   else
     throwAt m s!"Unknown bound variable with index {i}"
@@ -224,7 +232,7 @@ private def toCoreMetaData (sr : SourceRange) : TranslateM (Imperative.MetaData 
   return Imperative.MetaData.ofSourceRange (.file file) sr
 
 private def mkCoreApp (op : Core.Expression.Expr) (args : List Core.Expression.Expr) : Core.Expression.Expr :=
-  Lambda.LExpr.mkApp () op args
+  Lambda.LExpr.mkApp booleLoc op args
 
 private def typeRange : Boole.Type → SourceRange
   | .bvar m _ => m
@@ -242,6 +250,8 @@ private def typeRange : Boole.Type → SourceRange
   | .Sequence m _ => m
   | .Set m _ => m
   | .nat m => m
+  | .pair m _ _ => m
+  | .option m _ => m
 
 private def toCoreMonoType (t : Boole.Type) : TranslateM Lambda.LMonoTy := do
   match t with
@@ -255,6 +265,7 @@ private def toCoreMonoType (t : Boole.Type) : TranslateM Lambda.LMonoTy := do
   | .arrow _ a b => return .arrow (← toCoreMonoType a) (← toCoreMonoType b)
   | .bool _ => return .bool
   | .int _ => return .int
+  | .real _ => return .real
   | .string _ => return .string
   | .bv _ (.W1 _)   => return .bitvec 1
   | .bv _ (.W8 _)   => return .bitvec 8
@@ -266,6 +277,8 @@ private def toCoreMonoType (t : Boole.Type) : TranslateM Lambda.LMonoTy := do
   | .Sequence _ elem => return .tcons "Sequence" [← toCoreMonoType elem]
   -- Grammar-level binary nat types (injected into SMT by verify when no user decl exists)
   | .nat _ => return .tcons "nat" []
+  | .pair _ a b => return .tcons "pair" [← toCoreMonoType b, ← toCoreMonoType a]
+  | .option _ t => return .tcons "option" [← toCoreMonoType t]
   | _ => throwAt (typeRange t) s!"Unsupported Boole type: {repr t}"
 
 private def toCoreType (t : Boole.Type) : TranslateM Core.Expression.Ty := do
@@ -314,18 +327,22 @@ private def bvWidth (m : SourceRange) (ty : Boole.Type) : TranslateM Nat :=
 
 private def toCoreBvUn (m : SourceRange) (ty : Boole.Type) (op : String) (a : Core.Expression.Expr) : TranslateM Core.Expression.Expr := do
   let n ← bvWidth m ty
-  return .app () (.op () ⟨s!"Bv{n}.{op}", ()⟩ none) a
+  return .app booleLoc (.op booleLoc ⟨s!"Bv{n}.{op}", ()⟩ none) a
 
 private def toCoreBvBin (m : SourceRange) (ty : Boole.Type) (op : String) (a b : Core.Expression.Expr) : TranslateM Core.Expression.Expr := do
   let n ← bvWidth m ty
-  return mkCoreApp (.op () ⟨s!"Bv{n}.{op}", ()⟩ none) [a, b]
+  return mkCoreApp (.op booleLoc ⟨s!"Bv{n}.{op}", ()⟩ none) [a, b]
 
 private def toCoreTypedUn (m : SourceRange) (ty : Boole.Type) (op : String) (a : Core.Expression.Expr) : TranslateM Core.Expression.Expr := do
   match ty with
   | .int _ =>
-    let iop : Core.Expression.Expr := .op () ⟨s!"Int.{op}", ()⟩ none
-    return .app () iop a
+    let iop : Core.Expression.Expr := .op booleLoc ⟨s!"Int.{op}", ()⟩ none
+    return .app booleLoc iop a
   | .nat _ => throwAt m s!"'nat' does not support unary negation"
+  | .real _ =>
+    match op with
+    | "Neg" => return .app booleLoc Core.realNegOp a
+    | _ => throwAt m s!"Unsupported real operation: {op}"
   | _ => toCoreBvUn m ty op a
 
 -- Bitvector comparison operators use unsigned variants by default (Le→ULe, etc.).
@@ -338,10 +355,22 @@ private def toBvCmpOp (op : String) : String :=
 private def toCoreTypedBin (m : SourceRange) (ty : Boole.Type) (op : String) (a b : Core.Expression.Expr) : TranslateM Core.Expression.Expr := do
   match ty with
   | .int _ =>
-    let iop : Core.Expression.Expr := .op () ⟨s!"Int.{op}", ()⟩ none
+    let iop : Core.Expression.Expr := .op booleLoc ⟨s!"Int.{op}", ()⟩ none
     return mkCoreApp iop [a, b]
   | .nat _ =>
-    return mkCoreApp (.op () ⟨s!"nat.{op.toLower}", ()⟩ none) [a, b]
+    return mkCoreApp (.op booleLoc ⟨s!"nat.{op.toLower}", ()⟩ none) [a, b]
+  | .real _ =>
+    let realOp ← match op with
+      | "Add" => pure Core.realAddOp
+      | "Sub" => pure Core.realSubOp
+      | "Mul" => pure Core.realMulOp
+      | "Div" => pure Core.realDivOp
+      | "Le"  => pure Core.realLeOp
+      | "Lt"  => pure Core.realLtOp
+      | "Ge"  => pure Core.realGeOp
+      | "Gt"  => pure Core.realGtOp
+      | _ => throwAt m s!"Unsupported real operation: {op}"
+    return mkCoreApp realOp [a, b]
   | _ => toCoreBvBin m ty (toBvCmpOp op) a b
 
 private def toCoreExtensionalEq
@@ -351,13 +380,13 @@ private def toCoreExtensionalEq
   match ty with
   | .Map _ _ keyTy =>
       let keyTy' ← toCoreMonoType keyTy
-      let idx : Core.Expression.Expr := .bvar () 0
+      let idx : Core.Expression.Expr := .bvar booleLoc 0
       let a := Lambda.LExpr.liftBVars 1 a
       let b := Lambda.LExpr.liftBVars 1 b
       let lhs := mkCoreApp Core.mapSelectOp [a, idx]
       let rhs := mkCoreApp Core.mapSelectOp [b, idx]
       let trigger := lhs
-      return .quant () .all "" (some keyTy') trigger (.eq () lhs rhs)
+      return .quant booleLoc .all "" (some keyTy') trigger (.eq booleLoc lhs rhs)
   | _ =>
       throwAt m s!"Extensional equality is currently only supported for Map types, got: {repr ty}"
 
@@ -373,6 +402,164 @@ private def oldifyExpr (inoutNames : List String) : Core.Expression.Expr → Cor
   | .abs m n ty body => .abs m n ty (oldifyExpr inoutNames body)
   | e => e
 
+
+private inductive Pattern where
+  | wild (ty : Lambda.LMonoTy)
+  | none (ty : Lambda.LMonoTy)
+  | var (ty : Lambda.LMonoTy)
+  | pair (a : Pattern) (b : Pattern)
+  | some (v : Pattern)
+  | ctor (tester: String) (accs : List String) (args: List Pattern)
+  deriving Inhabited
+
+/-- Instantiate type parameters in a type -/
+private def substTy (m : List (String × Lambda.LMonoTy)) : Lambda.LMonoTy → Lambda.LMonoTy
+  | .ftvar n    => (m.lookup n).getD (.ftvar n)
+  | .tcons c as => .tcons c (as.map (substTy m))
+  | t           => t
+
+/--
+  Elaborate surface pattern into a `Pattern`
+  recursively checks the pattern against the exprected Core Type `exTy`
+  throws error on mismatch
+
+    .pattern_ctor looks up the constructor name `c` in `ctorTypes`
+-/
+private partial def patOfAst(exTy : LMonoTy) : BooleDDM.Pattern SourceRange → TranslateM Pattern
+  | .pattern_wild _ => return .wild exTy
+  | .pattern_none m =>
+    match exTy with
+      | .tcons "option" [ty] => return .none ty
+      | _ => throwAt m s!"Pattern variable type mismatch: expected {repr exTy}"
+  | .pattern_var m _ decTy => do
+    let actualCore ← toCoreMonoType decTy
+    if exTy != actualCore then
+      throwAt m s!"Pattern variable type mismatch: expected {repr exTy}, got {repr decTy}"
+    else
+      return .var (← toCoreMonoType decTy)
+  | .pattern_pair m a b =>
+    match exTy with
+      | .tcons "pair" [leftTy, rightTy] =>
+        return .pair (← patOfAst leftTy a) (← patOfAst rightTy b)
+      | _ =>
+        throwAt m s!"Pair pattern expects a matching Pair type, got {repr exTy}"
+  | .pattern_some m v   =>
+    match exTy with
+      | .tcons "option" [ty] => return .some (← patOfAst ty v)
+      | _ => throwAt m s!"Option pattern expects a matching Option type, got {repr exTy}"
+  | .pattern_ctor m ⟨_, c⟩ ⟨_, args⟩ => do
+    -- get type of pattern from existing constructor types
+    let some dt := (← get).ctorTypes[c]?
+      | throwAt m s!"Unknown constructor '{c}' in pattern"
+    let some ctor := dt.constrs.find? (·.name.name == c)
+      | throwAt m s!"Constructor '{c}' not found in constructor list of datatype '{dt.name}'"
+    -- get type of expr
+    let .tcons tyName tyArgs := exTy
+      | throwAt m s!"Pattern for constructor '{c}' requires a datatype value, got {repr exTy}"
+    unless tyName == dt.name do throwAt m s!"Constructor '{c}' belongs to '{dt.name}' but the expected type is '{tyName}'"
+    unless dt.typeArgs.length == tyArgs.length && ctor.args.length == args.size do throwAt m s!"Constructor '{c}' expects '{ctor.args.length}' arguments"
+
+    let sub := dt.typeArgs.zip tyArgs
+    let patternType := args.toList.zip (ctor.args.map (·.2))
+    let pats ← patternType.mapM fun (p, fty) => patOfAst (substTy sub fty) p
+    let accs := ctor.args.map fun (id, _) => s!"{dt.name}..{id.name}"
+    return .ctor ctor.testerName accs pats
+
+/--
+  `p.lower s` matches the pattern `p` against the target expression `e` and
+  returns a list of testers and variable bindings per Pattern
+  `tests` : constructor testers recursively applied to e
+  `binds` : selector paths of named variables in `p`
+-/
+private partial def Pattern.lower (e: Core.Expression.Expr) :
+  Pattern → List Core.Expression.Expr × List Core.Expression.Expr
+  | .wild _ => ([], [])
+  | .var _  => ([], [e])
+  | .none _ => ([mkCoreApp (.op booleLoc (mkIdent "option..isNone") Option.none) [e]], [])
+  | .some v =>
+    let (tests, binds) := v.lower (mkCoreApp (.op booleLoc (mkIdent "option..val") Option.none) [e])
+    (mkCoreApp (.op booleLoc (mkIdent "option..isSome") Option.none) [e] :: tests, binds)
+  | .pair a b =>
+    let (tests1, binds1) := a.lower (mkCoreApp (.op booleLoc (mkIdent "pair..fst") Option.none) [e])
+    let (tests2, binds2) := b.lower (mkCoreApp (.op booleLoc (mkIdent "pair..snd") Option.none) [e])
+    (tests1 ++ tests2, binds1 ++ binds2)
+  | .ctor tester accs args =>
+    let rs  := (accs.zip args).map fun (acc, p) =>
+      p.lower (mkCoreApp (.op booleLoc (mkIdent acc) Option.none) [e])
+    (mkCoreApp (.op booleLoc (mkIdent tester) Option.none) [e] :: rs.flatMap (·.1), rs.flatMap (·.2))
+
+
+private def conj : List Core.Expression.Expr → Core.Expression.Expr
+  | [] => .true booleLoc
+  | [e] => e
+  | e :: es => mkCoreApp Core.boolAndOp [e, conj es]
+
+private def lowerArms (e: Core.Expression.Expr) : List (Pattern × TranslateM Core.Expression.Expr) → TranslateM Core.Expression.Expr
+  | [] => throw (Message.fromString "match: no arms")
+  | [(p, b)] =>
+    let (_, binds) := p.lower e
+    withBVarExprs binds.toArray b
+  | (p, b) :: rest =>
+    let (tests, binds) := p.lower e
+    return .ite booleLoc (conj tests) (← withBVarExprs binds.toArray b) (← lowerArms e rest)
+
+private def getTypeName : Lambda.LMonoTy → String
+  | .tcons name _ => name
+  | .ftvar name => name
+  | .bitvec _ => "bitvector"
+
+/--
+  checks whether pattern matches any possible value
+-/
+private def Pattern.isIrrefutable : Pattern → Bool
+| .wild _ => true
+| .var _ => true
+| .pair a b => isIrrefutable a && isIrrefutable b
+| _ => false
+
+/--
+  pattern matching is exhaustive if
+  - any pattern in `pats` is irrefutable e.g. wildcard `_`,
+  - the scrutinees type `ty` is an `option` and `pats` contains `none` and
+    `some(p)` with `p` irrefutable, or
+  - `ty` is a user datatype and every constructor has at least one pattern
+    naming it whose arguments are all irrefutable
+
+  throws an error otherwise
+
+  missing: recursive exhaustiveness check for nested constructors
+   (check is currently sound but incomplete)
+-/
+private def checkExhaustiveness
+  (m : SourceRange)
+  (ty : LMonoTy)
+  (pats : List Pattern)
+: TranslateM Unit := do
+  if (pats.any (·.isIrrefutable)) then return
+
+  let hasSomeAndNone := pats.any (fun | .some v => v.isIrrefutable | _ => false)
+                     && pats.any (fun | .none _ => true | _ => false)
+
+  let state ← get
+  let expCtors : Option (LDatatype Unit) :=
+   match ty with
+    | .tcons typeName _ =>
+        (state.ctorTypes.toList.find? fun (_, dt) => dt.name == typeName).map (·.2)
+    | _ => none
+
+  let hasAllCtors :=
+    match expCtors with
+    | some dt => dt.constrs.all fun ctor =>
+        pats.any fun
+          | .ctor tester _ args =>
+              tester == ctor.testerName && args.all (·.isIrrefutable)
+          | _ => false
+    | none => false
+
+  unless hasSomeAndNone || hasAllCtors do
+    throwAt m s!"Pattern match on {getTypeName ty} was not exhaustive, add _ => ..."
+
+
 -- Termination: the size of the argument, then a rank. The rank only matters for the two
 -- calls on an argument of the same size: `toCoreExpr e` asks `toCoreQuantExpr? e`
 -- (rank 3 to 1), and `toCoreQuant` lowers its `body` with `toCoreExpr` (rank 4 to 3).
@@ -384,10 +571,10 @@ private def toCoreQuant
     (body : Boole.Expr) : TranslateM Core.Expression.Expr := do
   let decls := declListToList ds
   let tys ← decls.mapM fun (.bind_mk _ _ _ ty) => toCoreMonoType ty
-  let qBVars : Array Core.Expression.Expr := (decls.toArray.mapIdx fun i _ => .bvar () i)
+  let qBVars : Array Core.Expression.Expr := (decls.toArray.mapIdx fun i _ => .bvar booleLoc i)
   let body' ← withBVarExprs qBVars (toCoreExpr body)
   let q := if isForall then Lambda.QuantifierKind.all else Lambda.QuantifierKind.exist
-  return tys.foldr (fun ty acc => .quant () q "" (some ty) (.bvar () 0) acc) body'
+  return tys.foldr (fun ty acc => .quant booleLoc q "" (some ty) (.bvar booleLoc 0) acc) body'
   termination_by (SizeOf.sizeOf body, 4)
 
 /--
@@ -433,9 +620,9 @@ private def toCoreExpr (e : Boole.Expr) : TranslateM Core.Expression.Expr := do
   | .fvar m i =>
     let id := mkIdent (← getFVarName m i)
     if (← getFVarIsOp m i) then
-      return .op () id none
+      return .op booleLoc id none
     else
-      return .fvar () id none
+      return .fvar booleLoc id none
   | .bvar m i => getBVarExpr m i
   | .let_in_expr _ _bind value body =>
     -- Assumption: `value` contains no free variables that share names with
@@ -443,27 +630,33 @@ private def toCoreExpr (e : Boole.Expr) : TranslateM Core.Expression.Expr := do
     -- are pure arithmetic with no name collisions.
     let value' ← toCoreExpr value
     withBVarExprs #[value'] (toCoreExpr body)
-  | .app _ f a => return .app () (← toCoreExpr f) (← toCoreExpr a)
-  | .not _ a => return .app () Core.boolNotOp (← toCoreExpr a)
-  | .bv1Lit _ ⟨_, n⟩ => return .bitvecConst () 1 n
-  | .bv8Lit _ ⟨_, n⟩ => return .bitvecConst () 8 n
-  | .bv16Lit _ ⟨_, n⟩ => return .bitvecConst () 16 n
-  | .bv32Lit _ ⟨_, n⟩ => return .bitvecConst () 32 n
-  | .bv64Lit _ ⟨_, n⟩ => return .bitvecConst () 64 n
-  | .bv128Lit _ ⟨_, n⟩ => return .bitvecConst () 128 n
-  | .natToInt _ ⟨_, n⟩ => return .intConst () (Int.ofNat n)
-  | .if _ _ c t f => return .ite () (← toCoreExpr c) (← toCoreExpr t) (← toCoreExpr f)
+  | .app _ f a => return .app booleLoc (← toCoreExpr f) (← toCoreExpr a)
+  | .not _ a => return .app booleLoc Core.boolNotOp (← toCoreExpr a)
+  | .bv1Lit _ ⟨_, n⟩ => return .bitvecConst booleLoc 1 n
+  | .bv8Lit _ ⟨_, n⟩ => return .bitvecConst booleLoc 8 n
+  | .bv16Lit _ ⟨_, n⟩ => return .bitvecConst booleLoc 16 n
+  | .bv32Lit _ ⟨_, n⟩ => return .bitvecConst booleLoc 32 n
+  | .bv64Lit _ ⟨_, n⟩ => return .bitvecConst booleLoc 64 n
+  | .bv128Lit _ ⟨_, n⟩ => return .bitvecConst booleLoc 128 n
+  | .realLit _ ⟨_, d⟩ =>
+    return .rationalConst booleLoc (StrataDDM.Decimal.toRat d)
+  | .fracLit m ⟨_, num⟩ ⟨_, den⟩ =>
+    if den == 0 then
+      throwAt m "fracLit: denominator must be non-zero"
+    return .rationalConst booleLoc (Core.FracLit.fracDecode num den)
+  | .natToInt _ ⟨_, n⟩ => return .intConst booleLoc (Int.ofNat n)
+  | .if _ _ c t f => return .ite booleLoc (← toCoreExpr c) (← toCoreExpr t) (← toCoreExpr f)
   | .map_get _ _ _ a i => return mkCoreApp Core.mapSelectOp [← toCoreExpr a, ← toCoreExpr i]
   | .map_set _ _ _ a i v => return mkCoreApp Core.mapUpdateOp [← toCoreExpr a, ← toCoreExpr i, ← toCoreExpr v]
-  | .btrue _ => return .true ()
-  | .bfalse _ => return .false ()
+  | .btrue _ => return .true booleLoc
+  | .bfalse _ => return .false booleLoc
   | .and _ a b => return mkCoreApp Core.boolAndOp [← toCoreExpr a, ← toCoreExpr b]
   | .or _ a b => return mkCoreApp Core.boolOrOp [← toCoreExpr a, ← toCoreExpr b]
   | .equiv _ a b => return mkCoreApp Core.boolEquivOp [← toCoreExpr a, ← toCoreExpr b]
   | .implies _ a b => return mkCoreApp Core.boolImpliesOp [← toCoreExpr a, ← toCoreExpr b]
   | .ext_equal m ty a b => return ← toCoreExtensionalEq m ty (← toCoreExpr a) (← toCoreExpr b)
-  | .equal _ _ a b => return .eq () (← toCoreExpr a) (← toCoreExpr b)
-  | .not_equal _ _ a b => return .app () Core.boolNotOp (.eq () (← toCoreExpr a) (← toCoreExpr b))
+  | .equal _ _ a b => return .eq booleLoc (← toCoreExpr a) (← toCoreExpr b)
+  | .not_equal _ _ a b => return .app booleLoc Core.boolNotOp (.eq booleLoc (← toCoreExpr a) (← toCoreExpr b))
   | .le m ty a b => toCoreTypedBin m ty "Le" (← toCoreExpr a) (← toCoreExpr b)
   | .lt m ty a b => toCoreTypedBin m ty "Lt" (← toCoreExpr a) (← toCoreExpr b)
   | .ge m ty a b => toCoreTypedBin m ty "Ge" (← toCoreExpr a) (← toCoreExpr b)
@@ -518,12 +711,12 @@ private def toCoreExpr (e : Boole.Expr) : TranslateM Core.Expression.Expr := do
   -- Sequence.dropFirst(s)    = drop first element
   -- Sequence.subrange(s,lo,hi) = take(drop(s,lo), hi-lo)
   | .seq_skip      _ _ s n     => return mkCoreApp Core.seqDropOp   [← toCoreExpr s, ← toCoreExpr n]
-  | .seq_drop_first _ _ s      => return mkCoreApp Core.seqDropOp   [← toCoreExpr s, .intConst () 1]
+  | .seq_drop_first _ _ s      => return mkCoreApp Core.seqDropOp   [← toCoreExpr s, .intConst booleLoc 1]
   | .seq_subrange  _ _ s lo hi => do
       let s'  ← toCoreExpr s
       let lo' ← toCoreExpr lo
       let hi' ← toCoreExpr hi
-      let intSub : Core.Expression.Expr := .op () ⟨"Int.Sub", ()⟩ none
+      let intSub : Core.Expression.Expr := .op booleLoc ⟨"Int.Sub", ()⟩ none
       return mkCoreApp Core.seqTakeOp
         [mkCoreApp Core.seqDropOp [s', lo'], mkCoreApp intSub [hi', lo']]
   | .seq_empty_bv8 _  => return Core.seqEmptyOp (some (.bitvec 8))
@@ -547,43 +740,118 @@ private def toCoreExpr (e : Boole.Expr) : TranslateM Core.Expression.Expr := do
   | .lambda _ _ decls body => do
       let declsList := declListToList decls
       let tys ← declsList.mapM fun (.bind_mk _ _ _ ty) => toCoreMonoType ty
-      let bvars : Array Core.Expression.Expr := declsList.toArray.mapIdx fun i _ => .bvar () i
+      let bvars : Array Core.Expression.Expr := declsList.toArray.mapIdx fun i _ => .bvar booleLoc i
       let body' ← withBVarExprs bvars (toCoreExpr body)
-      return tys.foldr (fun ty acc => .abs () "" (some ty) acc) body'
+      return tys.foldr (fun ty acc => .abs booleLoc "" (some ty) acc) body'
   -- Function application: `(f)(x)`  →  Core .app
-  | .apply_expr _ _ _ f x => return .app () (← toCoreExpr f) (← toCoreExpr x)
+  | .apply_expr _ _ _ f x => return .app booleLoc (← toCoreExpr f) (← toCoreExpr x)
   -- Core built-in function syntax: as_uint(e), as_sint(e), as_bv{n}(e)
   | .as_uint m ty e =>
     if let some n := bvWidth? ty then
-      return mkCoreApp (.op () (mkIdent s!"Bv{n}.ToUInt") none) [← toCoreExpr e]
+      return mkCoreApp (.op booleLoc (mkIdent s!"Bv{n}.ToUInt") none) [← toCoreExpr e]
     else match ty with
     | .int _ => toCoreExpr e
     | _ => throwAt m s!"'as_uint' requires a bitvector source type, got: {repr ty}"
   | .as_sint m ty e =>
     if let some n := bvWidth? ty then
-      return mkCoreApp (.op () (mkIdent s!"Bv{n}.ToInt") none) [← toCoreExpr e]
+      return mkCoreApp (.op booleLoc (mkIdent s!"Bv{n}.ToInt") none) [← toCoreExpr e]
     else match ty with
     | .int _ => toCoreExpr e
     | _ => throwAt m s!"'as_sint' requires a bitvector source type, got: {repr ty}"
-  | .as_bv1   _ e => return mkCoreApp (.op () (mkIdent "Int.ToBv1")   none) [← toCoreExpr e]
-  | .as_bv8   _ e => return mkCoreApp (.op () (mkIdent "Int.ToBv8")   none) [← toCoreExpr e]
-  | .as_bv16  _ e => return mkCoreApp (.op () (mkIdent "Int.ToBv16")  none) [← toCoreExpr e]
-  | .as_bv32  _ e => return mkCoreApp (.op () (mkIdent "Int.ToBv32")  none) [← toCoreExpr e]
-  | .as_bv64  _ e => return mkCoreApp (.op () (mkIdent "Int.ToBv64")  none) [← toCoreExpr e]
-  | .as_bv128 _ e => return mkCoreApp (.op () (mkIdent "Int.ToBv128") none) [← toCoreExpr e]
-  | .nat_toInt   _ n => return mkCoreApp (.op () (mkIdent "nat.toInt")   none) [← toCoreExpr n]
-  | .nat_fromInt _ x => return mkCoreApp (.op () (mkIdent "nat.fromInt") none) [← toCoreExpr x]
-  | .nat_add _ a b => return mkCoreApp (.op () (mkIdent "nat.add") none) [← toCoreExpr a, ← toCoreExpr b]
-  | .nat_sub _ a b => return mkCoreApp (.op () (mkIdent "nat.sub") none) [← toCoreExpr a, ← toCoreExpr b]
-  | .nat_mul _ a b => return mkCoreApp (.op () (mkIdent "nat.mul") none) [← toCoreExpr a, ← toCoreExpr b]
-  | .nat_div _ a b => return mkCoreApp (.op () (mkIdent "nat.div") none) [← toCoreExpr a, ← toCoreExpr b]
-  | .nat_mod _ a b => return mkCoreApp (.op () (mkIdent "nat.mod") none) [← toCoreExpr a, ← toCoreExpr b]
-  | .nat_lt  _ a b => return mkCoreApp (.op () (mkIdent "nat.lt")  none) [← toCoreExpr a, ← toCoreExpr b]
-  | .nat_le  _ a b => return mkCoreApp (.op () (mkIdent "nat.le")  none) [← toCoreExpr a, ← toCoreExpr b]
-  | .nat_gt  _ a b => return mkCoreApp (.op () (mkIdent "nat.gt")  none) [← toCoreExpr a, ← toCoreExpr b]
-  | .nat_ge  _ a b => return mkCoreApp (.op () (mkIdent "nat.ge")  none) [← toCoreExpr a, ← toCoreExpr b]
+  | .as_bv1   _ e => return mkCoreApp (.op booleLoc (mkIdent "Int.ToBv1")   none) [← toCoreExpr e]
+  | .as_bv8   _ e => return mkCoreApp (.op booleLoc (mkIdent "Int.ToBv8")   none) [← toCoreExpr e]
+  | .as_bv16  _ e => return mkCoreApp (.op booleLoc (mkIdent "Int.ToBv16")  none) [← toCoreExpr e]
+  | .as_bv32  _ e => return mkCoreApp (.op booleLoc (mkIdent "Int.ToBv32")  none) [← toCoreExpr e]
+  | .as_bv64  _ e => return mkCoreApp (.op booleLoc (mkIdent "Int.ToBv64")  none) [← toCoreExpr e]
+  | .as_bv128 _ e => return mkCoreApp (.op booleLoc (mkIdent "Int.ToBv128") none) [← toCoreExpr e]
+  | .nat_toInt   _ n => return mkCoreApp (.op booleLoc (mkIdent "nat.toInt")   none) [← toCoreExpr n]
+  | .nat_fromInt _ x => return mkCoreApp (.op booleLoc (mkIdent "nat.fromInt") none) [← toCoreExpr x]
+  | .nat_add _ a b => return mkCoreApp (.op booleLoc (mkIdent "nat.add") none) [← toCoreExpr a, ← toCoreExpr b]
+  | .nat_sub _ a b => return mkCoreApp (.op booleLoc (mkIdent "nat.sub") none) [← toCoreExpr a, ← toCoreExpr b]
+  | .nat_mul _ a b => return mkCoreApp (.op booleLoc (mkIdent "nat.mul") none) [← toCoreExpr a, ← toCoreExpr b]
+  | .nat_div _ a b => return mkCoreApp (.op booleLoc (mkIdent "nat.div") none) [← toCoreExpr a, ← toCoreExpr b]
+  | .nat_mod _ a b => return mkCoreApp (.op booleLoc (mkIdent "nat.mod") none) [← toCoreExpr a, ← toCoreExpr b]
+  | .nat_lt  _ a b => return mkCoreApp (.op booleLoc (mkIdent "nat.lt")  none) [← toCoreExpr a, ← toCoreExpr b]
+  | .nat_le  _ a b => return mkCoreApp (.op booleLoc (mkIdent "nat.le")  none) [← toCoreExpr a, ← toCoreExpr b]
+  | .nat_gt  _ a b => return mkCoreApp (.op booleLoc (mkIdent "nat.gt")  none) [← toCoreExpr a, ← toCoreExpr b]
+  | .nat_ge  _ a b => return mkCoreApp (.op booleLoc (mkIdent "nat.ge")  none) [← toCoreExpr a, ← toCoreExpr b]
+  | .pair_mk _ _ _ a b   => return mkCoreApp (.op booleLoc (mkIdent "MkPair") none) [← toCoreExpr a, ← toCoreExpr b]
+  | .pair_fst _ _ _ t    => return mkCoreApp (.op booleLoc (mkIdent "pair..fst") none) [← toCoreExpr t]
+  | .pair_snd _ _ _ t    => return mkCoreApp (.op booleLoc (mkIdent "pair..snd") none) [← toCoreExpr t]
+  | .pair_isPair _ _ _ p => return mkCoreApp (.op booleLoc (mkIdent "pair..isMkPair") none) [← toCoreExpr p]
+  | .option_some _ _ e   => return mkCoreApp (.op booleLoc (mkIdent "some") none) [← toCoreExpr e]
+  | .option_none _ t     => return mkCoreApp (.op booleLoc (mkIdent "none") (some (.tcons "option" [← toCoreMonoType t]))) []
+  | .option_isSome _ _ o => return mkCoreApp (.op booleLoc (mkIdent "option..isSome") none) [← toCoreExpr o]
+  | .option_isNone _ _ o => return mkCoreApp (.op booleLoc (mkIdent "option..isNone") none) [← toCoreExpr o]
+  | .option_get _ _ o    => return mkCoreApp (.op booleLoc (mkIdent "option.get") none) [← toCoreExpr o]
+  | .option_getOrElse _ _ o d => return mkCoreApp (.op booleLoc (mkIdent "option.getOrElse") none) [← toCoreExpr o, ← toCoreExpr d]
+  /-  Lowering of `matches`
+        e matches P(x : T)            ==>  isP(e)
+        e matches P(x : T) && body    ==>  isP(e) ∧ body[x := sel_P(e)]
+        e matches P(x : T) ==> body   ==>  isP(e) ==> body[x := sel_P(e)]
+    `patOfAst` type-checks the pattern against the type of `e`-/
+  | .matches_expr_and _ matchTy e p body => do
+    let pat ← patOfAst (← toCoreMonoType matchTy) p
+    let (tests, binds) := pat.lower (← toCoreExpr e)
+    let body' ←  withBVarExprs binds.toArray (toCoreExpr body)
+    return conj (tests ++ [body'])
+  | .matches_expr_impl _ matchTy e p body => do
+    let pat ← patOfAst (← toCoreMonoType matchTy) p
+    let (tests, binds) := pat.lower (← toCoreExpr e)
+    let body' ←  withBVarExprs binds.toArray (toCoreExpr body)
+      return mkCoreApp Core.boolImpliesOp [conj tests, body']
+  | .matches_expr _ matchTy e p => do
+    let pat ← patOfAst (← toCoreMonoType matchTy) p
+    let (tests, _) := pat.lower (← toCoreExpr e)
+    return conj tests
+  /-
+  Lowering of `match`
+    match e { P1(x : T) => b1, ..., Pn => bn, _ => b }
+    lowers to
+    `ite(is_P1(e), b1[x := sel_P1(e)], ...  ite tests_Pn(e), bn[binds_Pn(e)], b))`
+
+    `tests` list of testers joined with `∧`
+    `binds` list of selectors
+    last arm becomes else
+    `checkExhaustive` checks exhaustiveness of patterns and throws error on violation
+    `patOfAst`typechecks `e` against each Pattern `Pi`
+    Core's `resolve` checks that result type of each arm is the same
+  -/
+  | .match_expr m _ matchTy e p b ⟨_, r⟩  => do
+    let arms := (p , b) :: r.toList.map (fun | .match_tail_arm _ p b =>(p, b))
+    let exTy ← toCoreMonoType matchTy
+    let pats ← arms.mapM fun (p, _) => patOfAst exTy p
+    let bodys := toCoreBodies b r
+    checkExhaustiveness m exTy pats
+    let arms' := pats.zip bodys
+    let e' ← toCoreExpr e
+    lowerArms e' arms'
+  | .unaryArithReal _ (.real_neg _) a =>
+    return .app booleLoc Core.realNegOp (← toCoreExpr a)
+  | .binaryArithBasicReal _ f a b =>
+    let op := match f with
+      | .real_add _ => Core.realAddOp
+      | .real_sub _ => Core.realSubOp
+      | .real_mul _ => Core.realMulOp
+    return mkCoreApp op [← toCoreExpr a, ← toCoreExpr b]
+  | .binaryArithDivModReal _ (.real_div _) a b =>
+    return mkCoreApp Core.realDivOp [← toCoreExpr a, ← toCoreExpr b]
+  | .binaryCmpBaseReal _ f a b =>
+    let op := match f with
+      | .real_le _ => Core.realLeOp
+      | .real_lt _ => Core.realLtOp
+      | .real_ge _ => Core.realGeOp
+      | .real_gt _ => Core.realGtOp
+    return mkCoreApp op [← toCoreExpr a, ← toCoreExpr b]
   | _ => throw (Message.fromString s!"Unsupported expression: {repr e}")
   termination_by (SizeOf.sizeOf e, 3)
+
+private def toCoreBodies (b : Boole.Expr) (r : Array (BooleDDM.MatchRest SourceRange)) :
+    List (TranslateM Core.Expression.Expr) :=
+  match r with
+  | ⟨[]⟩ => [toCoreExpr b]
+  | ⟨.match_tail_arm _ _ b' :: rest⟩ => toCoreExpr b :: toCoreBodies b' ⟨rest⟩
+  termination_by (SizeOf.sizeOf b + SizeOf.sizeOf r, 0)
 
 end
 
@@ -619,11 +887,11 @@ private def forArithOps (ty : Lambda.LMonoTy) :
     Core.Expression.Expr × Core.Expression.Expr × Core.Expression.Expr × Core.Expression.Expr :=
   match ty with
   | .bitvec n =>
-    (.op () ⟨s!"Bv{n}.ULe", ()⟩ none,
-     .op () ⟨s!"Bv{n}.Add", ()⟩ none,
-     .op () ⟨s!"Bv{n}.Sub", ()⟩ none,
-     .bitvecConst () n 1)
-  | _ => (Core.intLeOp, Core.intAddOp, Core.intSubOp, .intConst () 1)
+    (.op booleLoc ⟨s!"Bv{n}.ULe", ()⟩ none,
+     .op booleLoc ⟨s!"Bv{n}.Add", ()⟩ none,
+     .op booleLoc ⟨s!"Bv{n}.Sub", ()⟩ none,
+     .bitvecConst booleLoc n 1)
+  | _ => (Core.intLeOp, Core.intAddOp, Core.intSubOp, .intConst booleLoc 1)
 
 private def lowerFor
     (m : SourceRange)
@@ -644,7 +912,7 @@ private def lowerVarStatement (m : SourceRange) (ds : BooleDDM.DeclList SourceRa
   let mut newBVarsRev : List Core.Expression.Expr := []
   for d in declListToList ds do
     let (id, ty) ← toCoreBind d
-    newBVarsRev := (.fvar () id none : Core.Expression.Expr) :: newBVarsRev
+    newBVarsRev := (.fvar booleLoc id none : Core.Expression.Expr) :: newBVarsRev
     outRev := Core.Statement.init id ty .nondet (← toCoreMetaData m) :: outRev
   modify fun st => { st with bvars := st.bvars ++ newBVarsRev.reverse.toArray }
   return outRev.reverse
@@ -683,7 +951,7 @@ private def constructProcArgsPrefix (n : String)
   let (modifiesTyped, readOnlyGlobals) ← getGlobalParamPrefix n
   let modifiesArgs := modifiesTyped.map fun (id, _) => Imperative.CallArg.inoutArg id
   let readOnlyArgs := readOnlyGlobals.map
-    fun (id, _) => Imperative.CallArg.inArg (Lambda.LExpr.fvar () id none : Core.Expression.Expr)
+    fun (id, _) => Imperative.CallArg.inArg (Lambda.LExpr.fvar booleLoc id none : Core.Expression.Expr)
   return modifiesArgs ++ readOnlyArgs
 
 /-- Returns `true` when the annotation contains a bare `@[reachCheck]` flag,
@@ -708,7 +976,7 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
     | _ => return .block "var" out (← toCoreMetaData m)
   | .initStatement m _ ty ⟨_, n⟩ e =>
     let rhs ← toCoreExpr e
-    modify fun st => { st with bvars := st.bvars.push (.fvar () (mkIdent n) none) }
+    modify fun st => { st with bvars := st.bvars.push (.fvar booleLoc (mkIdent n) none) }
     return Core.Statement.init (mkIdent n) (← toCoreType ty) (.det rhs) (← toCoreMetaData m)
   | .assign m _ _ lhs rhs =>
     let rec lhsParts (lhs : BooleDDM.Lhs SourceRange) : TranslateM (String × List Core.Expression.Expr) := do
@@ -719,7 +987,7 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
         return (n, (← toCoreExpr i) :: isRev)
     let (n, idxsRev) ← lhsParts lhs
     let idxs := idxsRev.reverse
-    let base := .fvar () (mkIdent n) none
+    let base := .fvar booleLoc (mkIdent n) none
     return Core.Statement.set (mkIdent n) (nestMapSet base idxs (← toCoreExpr rhs)) (← toCoreMetaData m)
   | .assume m _ ⟨_, l?⟩ e =>
     return Core.Statement.assume (← defaultLabel m "assume" l?) (← toCoreExpr e) (← toCoreMetaData m)
@@ -741,7 +1009,7 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
       | .condNondet _ => pure .nondet
     return .ite cond thenb elseb (← toCoreMetaData m)
   | .choose_assign m ⟨_, lhs⟩ v pred =>
-    let lhsExpr : Core.Expression.Expr := .fvar () (mkIdent lhs) none
+    let lhsExpr : Core.Expression.Expr := .fvar booleLoc (mkIdent lhs) none
     let predExpr ← withBVarExprs #[lhsExpr] (toCoreExpr pred)
     let md ← toCoreMetaData m
     let label ← defaultLabel m "choose" none
@@ -751,9 +1019,9 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
     -- obligation verify as a false positive.
     let .mono_bind_mk _ _ vTy := v
     let vMonoTy ← toCoreMonoType vTy
-    let existsBody ← withBVarExprs #[.bvar () 0] (toCoreExpr pred)
+    let existsBody ← withBVarExprs #[.bvar booleLoc 0] (toCoreExpr pred)
     let existsExpr : Core.Expression.Expr :=
-      .quant () .exist "" (some vMonoTy) (.bvar () 0) existsBody
+      .quant booleLoc .exist "" (some vMonoTy) (.bvar booleLoc 0) existsBody
     let existenceAssert := Core.Statement.assert s!"{label}_exists" existsExpr md
     let havocStmt := Core.Statement.havoc (mkIdent lhs) md
     let assumeStmt := Core.Statement.assume label predExpr md
@@ -772,7 +1040,7 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
     let globalsPrefix ← constructProcArgsPrefix n
     let userIn := (← args.toList.mapM toCoreExpr).map Imperative.CallArg.inArg
     let userOut := (lhs.toList.map (mkIdent ·.val)).map Imperative.CallArg.outArg
-    return Core.Statement.call n (globalsPrefix ++ userIn ++ userOut) (← toCoreMetaData m)
+    return Core.Statement.call n none (globalsPrefix ++ userIn ++ userOut) (← toCoreMetaData m)
   | .call_statement m _ ⟨_, n⟩ ⟨_, callArgs⟩ => do
     -- Reject Core-only out/inout call argument syntax in Boole.
     -- Boole uses `call lhs := f(args)` for calls with outputs.
@@ -788,7 +1056,7 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
       match ca with
       | .callArgExpr _ e => return some (Imperative.CallArg.inArg (← toCoreExpr e))
       | _ => return none  -- unreachable: out/inout rejected above
-    return Core.Statement.call n (globalsPrefix ++ userIn) (← toCoreMetaData m)
+    return Core.Statement.call n none (globalsPrefix ++ userIn) (← toCoreMetaData m)
   | .block_statement m _ ⟨_, l⟩ b =>
     return .block l (← withBVars [] (toCoreBlock b)) (← toCoreMetaData m)
   | .exit_statement m _ ⟨_, l⟩ =>
@@ -811,21 +1079,22 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
     let outputMono ← toCoreMonoType ret
     let k := bsList.length
     let paramBVars : Array Core.Expression.Expr :=
-      bsList.toArray.mapIdx fun i _ => .bvar () (k - 1 - i)
+      bsList.toArray.mapIdx fun i _ => .bvar booleLoc (k - 1 - i)
     let bodyExpr ← withBVarExprs paramBVars (toCoreExpr body)
     let lambda := inputsMono.foldr
-      (fun (id, ty) acc => .abs () id.name (some ty) acc) bodyExpr
+      (fun (id, ty) acc => .abs booleLoc id.name (some ty) acc) bodyExpr
     let funcTy := Lambda.LMonoTy.mkArrow' outputMono (inputsMono.map (·.2))
     -- Keep function name in local scope for subsequent statements.
-    modify fun st => { st with bvars := st.bvars.push (.fvar () (mkIdent n) (some funcTy)) }
+    modify fun st => { st with bvars := st.bvars.push (.fvar booleLoc (mkIdent n) (some funcTy)) }
     return .init (mkIdent n) (.forAll [] funcTy) (.det lambda) (← toCoreMetaData m)
   | .for_statement m v init guard step invs body =>
     let (id, ty) ← toCoreMonoBind v
+    let initExpr ← toCoreExpr init
     withBVars [id.name] do
       let body ← withBVars [] (toCoreBlock body)
       lowerFor
         m id ty
-        (← toCoreExpr init)
+        initExpr
         (← toCoreExpr guard)
         (← toCoreExpr step)
         none
@@ -834,10 +1103,10 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
   | .for_to_by_statement m v init limit ⟨_, step?⟩ ⟨_, decr?⟩ invs body =>
     let (id, ty) ← toCoreMonoBind v
     let (leOp, addOp, _, one) := forArithOps ty
+    let initExpr ← toCoreExpr init
     let limitExpr ← toCoreExpr limit
     withBVars [id.name] do
-      let initExpr ← toCoreExpr init
-      let guard := mkCoreApp leOp [.fvar () id none, limitExpr]
+      let guard := mkCoreApp leOp [.fvar booleLoc id none, limitExpr]
       let stepExpr ← ((match step? with
         | none => pure one
         | some (.step _ e) => toCoreExpr e) : TranslateM Core.Expression.Expr)
@@ -846,15 +1115,15 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
         | some (.measure_mk _ e) => return some (← toCoreExpr e))
       let body ← withBVars [] (toCoreBlock body)
       lowerFor m id ty initExpr guard
-        (mkCoreApp addOp [.fvar () id none, stepExpr])
+        (mkCoreApp addOp [.fvar booleLoc id none, stepExpr])
         measureExpr (← toCoreInvariants invs) body
   | .for_down_to_by_statement m v init limit ⟨_, step?⟩ ⟨_, decr?⟩ invs body =>
     let (id, ty) ← toCoreMonoBind v
     let (leOp, _, subOp, one) := forArithOps ty
+    let initExpr ← toCoreExpr init
     let limitExpr ← toCoreExpr limit
     withBVars [id.name] do
-      let initExpr ← toCoreExpr init
-      let guard := mkCoreApp leOp [limitExpr, .fvar () id none]
+      let guard := mkCoreApp leOp [limitExpr, .fvar booleLoc id none]
       let stepExpr ← ((match step? with
         | none => pure one
         | some (.step _ e) => toCoreExpr e) : TranslateM Core.Expression.Expr)
@@ -863,7 +1132,7 @@ private def toCoreStmt (s : BooleDDM.Statement SourceRange) : TranslateM Core.St
         | some (.measure_mk _ e) => return some (← toCoreExpr e))
       let body ← withBVars [] (toCoreBlock body)
       lowerFor m id ty initExpr guard
-        (mkCoreApp subOp [.fvar () id none, stepExpr])
+        (mkCoreApp subOp [.fvar booleLoc id none, stepExpr])
         measureExpr (← toCoreInvariants invs) body
   termination_by SizeOf.sizeOf s
 
@@ -952,7 +1221,7 @@ private def lowerPureFuncDef
       | .casesBinding _ _ _ => true
       | _ => false
     let pres ← withBVars inputNames (toCoreSpecElts m n pres)
-    let pres := pres.preconditions.map (fun (_, c) => ⟨c.expr, ()⟩)
+    let pres := pres.preconditions.map (fun (_, c) => ⟨c.expr, booleLoc⟩)
     let body ← withBVars inputNames (toCoreExpr body)
     let measure ← withBVars inputNames (measure?.mapM toCoreExpr)
     let attr :=
@@ -1000,6 +1269,7 @@ private def translateProcedureDecl
     (outputs : ListMap Core.CoreIdent Lambda.LMonoTy)
     (spec? : Option (BooleDDM.Spec SourceRange))
     (body? : Option (BooleDDM.Block SourceRange))
+    (isOpaque : Bool := false)
     : TranslateM (List Core.Decl) := do
   let (modifiesTyped, readOnlyGlobals) ← getGlobalParamPrefix n
   let allInputs := modifiesTyped ++ readOnlyGlobals ++ inputs
@@ -1023,7 +1293,7 @@ private def translateProcedureDecl
   return [.proc {
     header := { name := mkIdent n, typeArgs := tys, inputs := allInputs, outputs := allOutputs }
     spec := spec
-    body := .structured body
+    body := .structured body isOpaque
   } .empty]
 
 private def toCoreDecls (cmd : BooleDDM.Command SourceRange) : TranslateM (List Core.Decl) := do
@@ -1037,15 +1307,15 @@ private def toCoreDecls (cmd : BooleDDM.Command SourceRange) : TranslateM (List 
         | none => pure []
         | some os => (monoDeclListToList os).mapM toCoreMonoBind
       translateProcedureDecl m n tys inputs outputs specAnn.val bodyAnn.val
-  | .command_procedure m _ nameAnn targsAnn ins specAnn bodyAnn =>
+  | .command_procedure m _ nameAnn targsAnn ins specAnn opqAnn bodyAnn =>
     let n := nameAnn.val
     if let some (param, kind) := hasOutOrInoutBinding ins then
       throwAt m s!"Boole procedure '{n}': '{kind}' modifier on parameter '{param}' is not supported. Use 'returns' syntax instead, e.g. 'procedure {n}(...) returns ({param} : T)'."
     let tys := match targsAnn.val with | none => [] | some ts => typeArgsToList ts
     withTypeBVars tys do
       let inputs ← (bindingsToList ins).mapM toCoreBinding
-      translateProcedureDecl m n tys inputs [] specAnn.val bodyAnn.val
-  | .command_cfg_procedure m _ nameAnn _ _ _ _ =>
+      translateProcedureDecl m n tys inputs [] specAnn.val bodyAnn.val opqAnn.val.isSome
+  | .command_cfg_procedure m _ nameAnn _ _ _ _ _ =>
     throwAt m s!"Boole procedure '{nameAnn.val}': CFG-form procedure bodies (`cfg ENTRY \{ ... }`) are not supported in Boole; use a structured body."
   | .command_typedecl _ _ ⟨_, n⟩ ⟨_, args?⟩ =>
     let params := match args? with
@@ -1095,23 +1365,23 @@ private def toCoreDecls (cmd : BooleDDM.Command SourceRange) : TranslateM (List 
       -- Push n+1 passthrough bvar entries (for z=bvar0, pn=bvar1, ..., p1=bvar n) so that
       -- getBVarExpr doesn't throw. Passthrough entries return the original index unchanged,
       -- so pred's natural de Bruijn indices are preserved in both branches of the guard.
-      let bvarPassthroughs := Array.range (numParams + 1) |>.map (.bvar () ·)
+      let bvarPassthroughs := Array.range (numParams + 1) |>.map (.bvar booleLoc ·)
       let predCore ← withBVarExprs bvarPassthroughs (toCoreExpr pred)
       -- f(p1,...,pn): p1 = bvar n (outermost), p2 = bvar n-1, ..., pn = bvar 1 (innermost param)
       let funcCallBvar : Core.Expression.Expr :=
         (List.range numParams).foldl (fun acc i =>
-          .app () acc (.bvar () (numParams - i)))
-          (.op () (mkIdent n) none)
-      let zEqF : Core.Expression.Expr := .eq () (.bvar () 0) funcCallBvar
+          .app booleLoc acc (.bvar booleLoc (numParams - i)))
+          (.op booleLoc (mkIdent n) none)
+      let zEqF : Core.Expression.Expr := .eq booleLoc (.bvar booleLoc 0) funcCallBvar
       let axiomInner := mkCoreApp Core.boolImpliesOp [zEqF, predCore]
       -- Both branches bind their own z; parameter indices stay unchanged.
       let existsExpr : Core.Expression.Expr :=
-        .quant () .exist "" (some vTy) (.bvar () 0) predCore
+        .quant booleLoc .exist "" (some vTy) (.bvar booleLoc 0) predCore
       let choiceExpr : Core.Expression.Expr :=
-        .quant () .all "" (some vTy) (.bvar () 0) axiomInner
+        .quant booleLoc .all "" (some vTy) (.bvar booleLoc 0) axiomInner
       let guardedChoice := mkCoreApp Core.boolImpliesOp [existsExpr, choiceExpr]
       let axiomExpr := (inputs.map Prod.snd).foldr (fun ty acc =>
-        .quant () .all "" (some ty) (.bvar () 0) acc) guardedChoice
+        .quant booleLoc .all "" (some ty) (.bvar booleLoc 0) acc) guardedChoice
       let axiomDecl : Core.Decl :=
         .ax { name := s!"{n}_choose_axiom", e := axiomExpr } .empty
       return [funcDecl, axiomDecl]
@@ -1127,7 +1397,7 @@ private def toCoreDecls (cmd : BooleDDM.Command SourceRange) : TranslateM (List 
           | some (.measure_mk _ e) => some e
           | _ => none
         let siblingBvars := prevNames.map fun sn =>
-          (.op () (mkIdent sn) none : Core.Expression.Expr)
+          (.op booleLoc (mkIdent sn) none : Core.Expression.Expr)
         let f ← withBVarExprs siblingBvars.toArray
           (lowerPureFuncDef m n tys bs ret pres body false measureExpr?)
         return ({ f with isRecursive := true } :: acc, prevNames ++ [n])
@@ -1160,7 +1430,7 @@ private def toCoreDecls (cmd : BooleDDM.Command SourceRange) : TranslateM (List 
     return [.proc {
       header := { name := mkIdent topLevelBlockProcedureName, typeArgs := [], inputs := [], outputs := [] }
       spec := { preconditions := [], postconditions := [] }
-      body := .structured (← toCoreBlock b)
+      body := .structured (← toCoreBlock b) false
     } .empty]
   | .command_datatypes _ _ ⟨_, decls⟩ =>
     let datatypes ← decls.toList.mapM toCoreDatatypeDecl
@@ -1184,8 +1454,9 @@ def formatProgram (prog : Boole.Program) (gctx : GlobalContext) (dialects : Dial
 def toCoreProgram (p : Boole.Program) (gctx : GlobalContext := {}) (fileName : String := "") : Except Message Core.Program := do
   match p with
   | .prog _ ⟨_, cmds⟩ =>
-    -- Pre-pass: collect global variable types and modifies info.
+    -- Pre-pass: collect global variable types, constructor types and modifies info.
     let mut varTypes : Std.HashMap String Lambda.LMonoTy := {}
+    let mut ctorTypes : Std.HashMap String (Lambda.LDatatype Unit) := {}
     let mut modMap : Std.HashMap String (List (Core.Expression.Ident × Lambda.LMonoTy)) := {}
     for cmd in cmds do
       match cmd with
@@ -1195,15 +1466,21 @@ def toCoreProgram (p : Boole.Program) (gctx : GlobalContext := {}) (fileName : S
       | .boole_procedure _ nameAnn _ _ _ _ specAnn _ =>
         let mods ← collectModifiesFromSpec fileName nameAnn.val specAnn.val varTypes
         if !mods.isEmpty then modMap := modMap.insert nameAnn.val mods
-      | .command_procedure _ _ nameAnn _ _ specAnn _ =>
+      | .command_procedure _ _ nameAnn _ _ specAnn _ _ =>
         let mods ← collectModifiesFromSpec fileName nameAnn.val specAnn.val varTypes
         if !mods.isEmpty then modMap := modMap.insert nameAnn.val mods
+      | .command_datatypes _ _ ⟨_, decls⟩ =>
+        ctorTypes := decls.foldl (init := ctorTypes) fun acc d =>
+        match (toCoreDatatypeDecl d).run' { gctx := gctx } with
+        | .ok dt => dt.constrs.foldl (init := acc) fun acc c => acc.insert c.name.name dt
+        | .error _ => acc
       | _ => pure ()
     let init : TranslateState := {
       fileName := fileName
       gctx := gctx
       modifiesMap := modMap
       globalVarTypes := varTypes
+      ctorTypes := ctorTypes
     }
     let act : TranslateM Core.Program := do
       let decls := (← cmds.mapM toCoreDecls).toList.flatten
@@ -1223,80 +1500,6 @@ def getProgram (p : StrataDDM.Program) : Except Message Boole.Program := do
   | .ok prog => return prog
   | .error e => throw (Message.fromString e)
 
--- Returns true if `ty` mentions the `nat` or `pos` sort anywhere (including nested).
-private def lMonoTyHasNatOrPos : Lambda.LMonoTy → Bool
-  | .tcons "nat" _ | .tcons "pos" _ => true
-  | .tcons _ args => args.attach.any fun ⟨a, _⟩ => lMonoTyHasNatOrPos a
-  | _ => false
-
-private def lTyHasNatOrPos : Lambda.LTy → Bool
-  | .forAll _ ty => lMonoTyHasNatOrPos ty
-
--- Returns true if `expr` contains any nat/pos operator call.
--- Used to catch nat usage in spec (requires/ensures) expressions and function bodies
--- where the surface types may be int (e.g. `ensures nat.toInt(nat.fromInt(x)) == x`).
-private def lExprUsesNatOrPos : Core.Expression.Expr → Bool
-  | .op _ id _           => ["nat.toInt", "nat.fromInt", "nat.add", "nat.sub", "nat.mul",
-                              "nat.div",  "nat.mod",     "nat.lt",  "nat.le",  "nat.gt",
-                              "nat.ge",   "pos.toInt",   "pos.fromInt"].contains id.name
-  | .app _ f x           => lExprUsesNatOrPos f || lExprUsesNatOrPos x
-  | .ite _ c t e         => lExprUsesNatOrPos c || lExprUsesNatOrPos t || lExprUsesNatOrPos e
-  | .eq _ a b            => lExprUsesNatOrPos a || lExprUsesNatOrPos b
-  | .abs _ _ _ body      => lExprUsesNatOrPos body
-  | .quant _ _ _ _ tr b  => lExprUsesNatOrPos tr || lExprUsesNatOrPos b
-  | _                    => false
-
--- Recursively scan a statement list for nat/pos-typed local variable declarations.
--- This catches `var z : nat := ...` inside procedure bodies that wouldn't appear
--- in the procedure's header input/output types.
-private def stmtListHasNatOrPos : List Core.Statement → Bool
-  | [] => false
-  | s :: rest =>
-    let here := match s with
-      | .cmd (.cmd (.init _ ty (.det e) _)) => lTyHasNatOrPos ty || lExprUsesNatOrPos e
-      | .cmd (.cmd (.init _ ty _ _))    => lTyHasNatOrPos ty
-      | .cmd (.cmd (.assert _ b _))     => lExprUsesNatOrPos b
-      | .cmd (.cmd (.assume _ b _))     => lExprUsesNatOrPos b
-      | .cmd (.cmd (.cover _ b _))      => lExprUsesNatOrPos b
-      | .cmd (.cmd (.set _ (.det e) _)) => lExprUsesNatOrPos e
-      | .block _ inner _                => stmtListHasNatOrPos inner
-      | .ite (.det c) thenb elseb _     =>
-          lExprUsesNatOrPos c || stmtListHasNatOrPos thenb || stmtListHasNatOrPos elseb
-      | .ite .nondet thenb elseb _      =>
-          stmtListHasNatOrPos thenb || stmtListHasNatOrPos elseb
-      | .loop (.det g) meas invs body _ =>
-          lExprUsesNatOrPos g
-          || meas.any lExprUsesNatOrPos
-          || invs.any (fun (_, e) => lExprUsesNatOrPos e)
-          || stmtListHasNatOrPos body
-      | .loop .nondet _ invs body _     =>
-          invs.any (fun (_, e) => lExprUsesNatOrPos e) || stmtListHasNatOrPos body
-      | _                               => false
-    here || stmtListHasNatOrPos rest
-
--- Returns true if any function, procedure, or datatype in `cp` references nat/pos.
--- Scans: input/output types, local variable types (body), spec expressions
--- (requires/ensures), and function body expressions — so `ensures nat.toInt(n) >= 0`
--- on an int-typed procedure correctly triggers natLibrary injection.
-private def coreProgUsesNatOrPos (cp : Core.Program) : Bool :=
-  cp.decls.any fun decl => match decl with
-    | .func f _ => f.inputs.values.any lMonoTyHasNatOrPos
-               || lMonoTyHasNatOrPos f.output
-               || f.body.any lExprUsesNatOrPos
-    | .recFuncBlock fs _ => fs.any fun f =>
-        f.inputs.values.any lMonoTyHasNatOrPos
-        || lMonoTyHasNatOrPos f.output
-        || f.body.any lExprUsesNatOrPos
-    | .proc p _ => p.header.inputs.values.any lMonoTyHasNatOrPos
-                || p.header.outputs.values.any lMonoTyHasNatOrPos
-                || (match p.body with
-                   | .structured ss => stmtListHasNatOrPos ss
-                   | .cfg _ => false)
-                || p.spec.preconditions.values.any  (fun c => lExprUsesNatOrPos c.expr)
-                || p.spec.postconditions.values.any (fun c => lExprUsesNatOrPos c.expr)
-    | .type (.data block) _ => block.any fun dt =>
-        dt.constrs.any fun c => c.args.any fun (_, ty) => lMonoTyHasNatOrPos ty
-    | _ => false
 
 -- ── Programmatic binary-nat preamble ─────────────────────────────────────────
 -- Builds the binary-nat library (pos/nat datatypes + arithmetic functions +
@@ -1307,14 +1510,14 @@ private def natCorePreamble : List Core.Decl :=
   let natTy  : LMonoTy := .tcons "nat"  []
   let intTy  : LMonoTy := .tcons "int"  []
   let boolTy : LMonoTy := .tcons "bool" []
-  let op' (n : String) : Core.Expression.Expr := .op   () ⟨n, ()⟩ none
-  let fv' (n : String) : Core.Expression.Expr := .fvar () ⟨n, ()⟩ none
-  let int' (n : Int) : Core.Expression.Expr := .intConst () n
-  let app1 (f a   : Core.Expression.Expr) : Core.Expression.Expr := .app () f a
-  let app2 (f a b : Core.Expression.Expr) : Core.Expression.Expr := .app () (.app () f a) b
-  let ite' (c t el : Core.Expression.Expr) : Core.Expression.Expr := .ite () c t el
-  let eq'  (a b    : Core.Expression.Expr) : Core.Expression.Expr := .eq  () a b
-  let bv0 : Core.Expression.Expr := .bvar () 0
+  let op' (n : String) : Core.Expression.Expr := .op   booleLoc ⟨n, ()⟩ none
+  let fv' (n : String) : Core.Expression.Expr := .fvar booleLoc ⟨n, ()⟩ none
+  let int' (n : Int) : Core.Expression.Expr := .intConst booleLoc n
+  let app1 (f a   : Core.Expression.Expr) : Core.Expression.Expr := .app booleLoc f a
+  let app2 (f a b : Core.Expression.Expr) : Core.Expression.Expr := .app booleLoc (.app booleLoc f a) b
+  let ite' (c t el : Core.Expression.Expr) : Core.Expression.Expr := .ite booleLoc c t el
+  let eq'  (a b    : Core.Expression.Expr) : Core.Expression.Expr := .eq  booleLoc a b
+  let bv0 : Core.Expression.Expr := .bvar booleLoc 0
   let constr (dt cname : String) (args : List (Core.Expression.Ident × LMonoTy)) : LConstr Unit :=
     { name := ⟨cname, ()⟩, args := args, testerName := s!"{dt}..is{cname}" }
   let mkFunc (name : String) (inputs : List (Core.Expression.Ident × LMonoTy))
@@ -1327,7 +1530,7 @@ private def natCorePreamble : List Core.Decl :=
   -- instead of a `define-fun` macro.  Meaning comes from separate axioms.
   let mkFuncNoBody (name : String) (inputs : List (Core.Expression.Ident × LMonoTy))
       (output : LMonoTy)
-      (pres : List (DL.Util.FuncPrecondition Core.Expression.Expr Unit) := []) : Core.Decl :=
+      (pres : List (DL.Util.FuncPrecondition Core.Expression.Expr Core.ExpressionMetadata) := []) : Core.Decl :=
     .func { name := ⟨name, ()⟩, typeArgs := [], inputs := inputs, output := output,
             body := none, attr := #[], axioms := [],
             preconditions := pres, measure := none }
@@ -1393,19 +1596,19 @@ private def natCorePreamble : List Core.Decl :=
   -- Bridge axioms
   let axNonneg : Core.Decl := .ax
     { name := "nat_nonneg"
-      e := .quant () .all "" (some natTy) bv0
+      e := .quant booleLoc .all "" (some natTy) bv0
              (app2 (op' "Int.Le") (int' 0) (app1 (op' "nat.toInt") bv0)) }
     .empty
   let axFromIntToInt : Core.Decl := .ax
     { name := "nat_fromInt_toInt"
-      e := .quant () .all "" (some intTy) bv0
+      e := .quant booleLoc .all "" (some intTy) bv0
              (mkCoreApp Core.boolImpliesOp
                [ app2 (op' "Int.Le") (int' 0) bv0
                , eq' (app1 (op' "nat.toInt") (app1 (op' "nat.fromInt") bv0)) bv0 ]) }
     .empty
   let axToIntFromInt : Core.Decl := .ax
     { name := "nat_toInt_fromInt"
-      e := .quant () .all "" (some natTy) bv0
+      e := .quant booleLoc .all "" (some natTy) bv0
              (eq' (app1 (op' "nat.fromInt") (app1 (op' "nat.toInt") bv0)) bv0) }
     .empty
 
@@ -1417,20 +1620,20 @@ private def natCorePreamble : List Core.Decl :=
     .empty
   let axToIntNpos : Core.Decl := .ax
     { name := "nat_toInt_Npos"
-      e := .quant () .all "" (some posTy) bv0
+      e := .quant booleLoc .all "" (some posTy) bv0
              (eq' (app1 (op' "nat.toInt") (app1 (op' "Npos") bv0))
                   (app1 (op' "pos.toInt") bv0)) }
     .empty
   let axFromIntNonpos : Core.Decl := .ax
     { name := "nat_fromInt_nonpos"
-      e := .quant () .all "" (some intTy) bv0
+      e := .quant booleLoc .all "" (some intTy) bv0
              (mkCoreApp Core.boolImpliesOp
                [ app2 (op' "Int.Le") bv0 (int' 0)
                , eq' (app1 (op' "nat.fromInt") bv0) (op' "N0") ]) }
     .empty
   let axFromIntPos : Core.Decl := .ax
     { name := "nat_fromInt_pos"
-      e := .quant () .all "" (some intTy) bv0
+      e := .quant booleLoc .all "" (some intTy) bv0
              (mkCoreApp Core.boolImpliesOp
                [ app2 (op' "Int.Lt") (int' 0) bv0
                , eq' (app1 (op' "nat.fromInt") bv0)
@@ -1449,7 +1652,7 @@ private def natCorePreamble : List Core.Decl :=
   -- `fromInt(toInt a <op> toInt b)` macros: a bridge round trip per arithmetic
   -- node, which E-matching does not find on large terms (Strata-Boole #14).
   -- `bvar 1` is the outer binder (a), `bvar 0` the inner (b).
-  let bv1 : Core.Expression.Expr := .bvar () 1
+  let bv1 : Core.Expression.Expr := .bvar booleLoc 1
   let tA := app1 (op' "nat.toInt") bv1
   let tB := app1 (op' "nat.toInt") bv0
   let distrib (nm op intOp : String) (guard : Option Core.Expression.Expr) : Core.Decl :=
@@ -1457,7 +1660,7 @@ private def natCorePreamble : List Core.Decl :=
     let body := match guard with
       | some g => mkCoreApp Core.boolImpliesOp [g, body]
       | none => body
-    .ax { name := nm, e := .quant () .all "" (some natTy) bv0 (.quant () .all "" (some natTy) bv0 body) }
+    .ax { name := nm, e := .quant booleLoc .all "" (some natTy) bv0 (.quant booleLoc .all "" (some natTy) bv0 body) }
         .empty
   let axAdd := distrib "nat_toInt_add" "nat.add" "Int.Add" none
   let axSub := distrib "nat_toInt_sub" "nat.sub" "Int.Sub" (some (app2 (op' "Int.Le") tB tA))
@@ -1471,7 +1674,7 @@ private def natCorePreamble : List Core.Decl :=
   , axToIntN0, axToIntNpos, axFromIntNonpos, axFromIntPos
   , axNonneg, axFromIntToInt, axToIntFromInt
   , mkFuncNoBody "nat.add" ab natTy
-  , mkFuncNoBody "nat.sub" ab natTy [⟨app2 (op' "Int.Le") toIntB toIntA, ()⟩]
+  , mkFuncNoBody "nat.sub" ab natTy [⟨app2 (op' "Int.Le") toIntB toIntA, booleLoc⟩]
   , mkFuncNoBody "nat.mul" ab natTy
   , mkFuncNoBody "nat.div" ab natTy
   , mkFuncNoBody "nat.mod" ab natTy
@@ -1482,20 +1685,190 @@ private def natCorePreamble : List Core.Decl :=
   , mkFunc    "nat.ge"  ab boolTy (app2 (op' "Int.Ge") toIntA toIntB)
   ]
 
-/-- Prepend the binary nat library to a Core program that uses grammar-level `nat`/`pos`.
-    Skipped when the user declared `nat`/`pos` themselves (the global context takes
+private def pairCorePreamble : List Core.Decl :=
+  let a : LMonoTy := .ftvar "a"
+  let b : LMonoTy := .ftvar "b"
+  let decl : LDatatype Unit :=
+    { name := "pair",
+      typeArgs := ["a", "b"],
+      constrs := [{ name := ⟨"MkPair", ()⟩,
+                    args := [(⟨"fst", ()⟩, a), (⟨"snd", ()⟩, b)],
+                    testerName := "pair..isMkPair" }],
+      constrs_ne := by simp }
+  [.type (.data [decl]) .empty]
+
+private def pairOpNames : List String :=
+  [ "MkPair", "pair..isMkPair", "pair..fst", "pair..snd"]
+
+
+
+private def optionCorePreamble : List Core.Decl :=
+  let T : LMonoTy := .ftvar "T"
+  let op' (n : String) : Core.Expression.Expr := .op booleLoc ⟨n, ()⟩ none
+  let fvar' (n : String) : Core.Expression.Expr := .fvar booleLoc ⟨n, ()⟩ none
+  let getFunc : Core.Decl := .func {
+    name := ⟨"option.get", ()⟩,
+    typeArgs := ["T"],
+    inputs := [(⟨"o", ()⟩, (.tcons "option" [T]))],
+    output := T,
+    body := some (.app booleLoc (op' "option..val") (fvar' "o")),
+    attr := #[],
+    axioms := [],
+    preconditions := [⟨.app booleLoc (op' "option..isSome") (fvar' "o"), booleLoc⟩],
+    measure := none
+  } .empty
+
+  let getOrElseFunc : Core.Decl := .func {
+    name := ⟨"option.getOrElse", ()⟩,
+    typeArgs := ["T"],
+    inputs := [(⟨"o", ()⟩, (.tcons "option" [T])), (⟨"default", ()⟩, T)],
+    output := T,
+    body := some (.ite booleLoc (.app booleLoc (op' "option..isSome") (fvar' "o"))
+      (.app booleLoc (op' "option..val") (fvar' "o")) (fvar' "default")),
+    attr := #[], axioms := [], preconditions := [], measure := none
+  } .empty
+
+  let decl : LDatatype Unit := {
+    name := "option",
+    typeArgs := ["T"],
+    constrs := [{
+      name := ⟨"none", ()⟩,
+      args := [],
+      testerName := "option..isNone"
+    },
+    {
+      name := ⟨"some", ()⟩,
+      args := [(⟨"val", () ⟩, T)],
+      testerName := "option..isSome"
+    }],
+    constrs_ne := by simp
+  }
+
+  [.type (.data [decl]) .empty, getFunc, getOrElseFunc]
+
+private def optionOpNames : List String :=
+  [ "some", "none", "option..isSome", "option..isNone", "option..val"]
+
+
+-- Returns true if `ty` mentions a sort with name `name` (including nested)
+mutual
+private def lMonoTyHasDt (name : String) : Lambda.LMonoTy → Bool
+  | .tcons n args => n == name || lMonoTyHasDtList name args
+  | _ => false
+
+private def lMonoTyHasDtList (name : String) : List Lambda.LMonoTy → Bool
+  | [] => false
+  | t :: ts => lMonoTyHasDt name t || lMonoTyHasDtList name ts
+end
+
+-- Returns true if `expr` contains any operator call in `ops` of the type checked in `tyTest`.
+-- Used to catch datatype usage in spec (requires/ensures) expressions and function bodies
+private def lExprUsesDt (tyTest : Lambda.LMonoTy → Bool) (ops : List String) : Core.Expression.Expr → Bool
+  | .op _ id ty           => ops.contains id.name || ty.any tyTest
+  | .app _ f x           => lExprUsesDt tyTest ops f || lExprUsesDt tyTest ops x
+  | .ite _ c t e         => lExprUsesDt tyTest ops c || lExprUsesDt tyTest ops t || lExprUsesDt tyTest ops e
+  | .eq _ a b            => lExprUsesDt tyTest ops a || lExprUsesDt tyTest ops b
+  | .abs _ _ ty body      => lExprUsesDt tyTest ops body || ty.any tyTest
+  | .quant _ _ _ ty tr b  => lExprUsesDt tyTest ops tr || lExprUsesDt tyTest ops b || ty.any tyTest
+  | _                    => false
+
+-- Recursively scan a statement list for local variable declarations for the datatype with a tester function.
+-- This catches `var z : datatype := ...` inside procedure bodies that wouldn't appear
+-- in the procedure's header input/output types.
+mutual
+private def stmtUsesDt (tyTest : Lambda.LMonoTy → Bool) (ops : List String) : Core.Statement → Bool
+    | .cmd (.cmd (.init _ ty (.det e) _))  => (match ty with | .forAll _ ty => tyTest ty) || lExprUsesDt tyTest ops e
+    | .cmd (.cmd (.init _ ty .nondet _))  => match ty with | .forAll _ ty => tyTest ty
+    | .cmd (.cmd (.assert _ b _))     => lExprUsesDt tyTest ops b
+    | .cmd (.cmd (.assume _ b _))     => lExprUsesDt tyTest ops b
+    | .cmd (.cmd (.cover _ b _))      => lExprUsesDt tyTest ops b
+    | .cmd (.cmd (.set _ (.det e) _)) => lExprUsesDt tyTest ops e
+    | .block _ inner _                => stmtUsesDtList tyTest ops inner
+    | .ite (.det c) thenb elseb _     =>
+        lExprUsesDt tyTest ops c || stmtUsesDtList tyTest ops thenb  || stmtUsesDtList tyTest ops elseb
+    | .ite .nondet thenb elseb _      =>
+      stmtUsesDtList tyTest ops thenb  || stmtUsesDtList tyTest ops elseb
+    | .loop (.det g) meas invs body _ =>
+        lExprUsesDt tyTest ops g
+        || meas.any (lExprUsesDt tyTest ops)
+        || invs.any (fun (_, e) => lExprUsesDt tyTest ops e)
+        || stmtUsesDtList tyTest ops body
+    | .loop .nondet _ invs body _     =>
+        invs.any (fun (_, e) => lExprUsesDt tyTest ops e) || stmtUsesDtList tyTest ops body
+    | _                               => false
+
+private def stmtUsesDtList (tyTest : Lambda.LMonoTy → Bool) (ops : List String) : List Core.Statement → Bool
+  | [] => false
+  | st :: sts => stmtUsesDt tyTest ops st || stmtUsesDtList tyTest ops sts
+
+end
+
+-- Returns true if any function, procedure, or datatype in `cp` references the datatype checked in `tyTest`.
+-- Scans: input/output types, local variable types (body), spec expressions
+-- (requires/ensures), and function body expressions — so `ensures nat.toInt(n) >= 0`
+-- on any procedure in `ops` correctly triggers natLibrary injection.
+private def coreProgUsesDt (cp : Core.Program) (tyTest : Lambda.LMonoTy → Bool) (ops : List String): Bool :=
+  cp.decls.any fun decl => match decl with
+  | .func f _ => f.inputs.values.any tyTest
+              || tyTest f.output
+              || f.body.any (lExprUsesDt tyTest ops)
+  | .recFuncBlock fs _ => fs.any fun f =>
+              f.inputs.values.any tyTest
+              || tyTest f.output
+              || f.body.any (lExprUsesDt tyTest ops)
+  | .proc p _ => p.header.inputs.values.any tyTest
+              || p.header.outputs.values.any tyTest
+              || (match p.body with
+                  | .structured ss _ => ss.any (stmtUsesDt tyTest ops)
+                  | .cfg _ _ | .abstract => false)
+              || p.spec.preconditions.values.any  (fun c => (lExprUsesDt tyTest ops) c.expr)
+              || p.spec.postconditions.values.any (fun c => (lExprUsesDt tyTest ops) c.expr)
+  | .type (.data block) _ => block.any fun dt => dt.constrs.any fun c => c.args.any fun(_, ty) => tyTest ty
+  | _ => false
+
+private def natOpNames : List String := [
+  "nat.toInt", "nat.fromInt",
+  "nat.add", "nat.sub", "nat.mul", "nat.div", "nat.mod",
+  "nat.lt", "nat.le", "nat.gt", "nat.ge",
+  "pos.toInt", "pos.fromInt"
+]
+-- Returns true if `ty` mentions the `nat` or `pos` sort anywhere (including nested).
+private def lMonoTyHasNatOrPos : Lambda.LMonoTy → Bool
+  | .tcons "nat" _ | .tcons "pos" _ => true
+  | .tcons _ args => args.attach.any fun ⟨a, _⟩ => lMonoTyHasNatOrPos a
+  | _ => false
+
+-- Returns true if any function, procedure, or datatype in `cp` references nat/pos.
+-- Scans: input/output types, local variable types (body), spec expressions
+-- (requires/ensures), and function body expressions — so `ensures nat.toInt(n) >= 0`
+-- on an int-typed procedure correctly triggers natLibrary injection.
+private def coreProgUsesNatOrPos (cp : Core.Program) : Bool :=
+  coreProgUsesDt cp lMonoTyHasNatOrPos natOpNames
+
+/-- Prepend the binary nat, pair and option libraries to a Core program that uses grammar-level `nat`/`pos`/`pair`/`option`.
+    Skipped when the user declared `nat`/`pos`/`pair`/`option` themselves (the global context takes
     precedence) and when the program does not mention them, so unrelated programs get no
     quantified axioms. `typeCheck`, `verify` and the `gen_smt_vcs_boole` path all go through
     this, so they see the same program. -/
-def withNatPreamble (gctx : StrataDDM.GlobalContext) (cp : Core.Program) : Core.Program :=
+def withDtPreambles (gctx : StrataDDM.GlobalContext) (cp : Core.Program) : Core.Program :=
   let hasUserNatDecl := (gctx.findIndex? "nat").isSome || (gctx.findIndex? "pos").isSome
-  if hasUserNatDecl || !coreProgUsesNatOrPos cp then cp
+  let cp := if hasUserNatDecl || !coreProgUsesNatOrPos cp then cp
   else { cp with decls := natCorePreamble ++ cp.decls }
+
+  let usesPair := coreProgUsesDt cp (lMonoTyHasDt "pair") pairOpNames
+  let hasUserPairDecl := (gctx.findIndex? "pair").isSome
+  let cp := if hasUserPairDecl || !usesPair then cp
+  else { cp with decls := pairCorePreamble ++ cp.decls }
+
+  let usesOption := coreProgUsesDt cp (lMonoTyHasDt "option") optionOpNames
+  let hasUserOptionDecl := (gctx.findIndex? "option").isSome
+  if hasUserOptionDecl || !usesOption then cp
+  else { cp with decls := optionCorePreamble ++ cp.decls }
 
 def typeCheck (p : StrataDDM.Program) (options : Core.VerifyOptions := .default) : Except Message Core.Program := do
   let prog ← getProgram p
   let coreProg ← toCoreProgram prog p.globalContext
-  Core.typeCheck options (withNatPreamble p.globalContext coreProg)
+  Core.typeCheck options (withDtPreambles p.globalContext coreProg)
 
 -- ── Validate-Candidate: pure-Lean nat arithmetic ─────────────────────────────
 -- When the incremental SMT solver returns `unknown (some m)` for a nat-using
@@ -1712,22 +2085,22 @@ private partial def evalExpr
       | _                        => none
   | _ => none
 
--- Returns `true` when (1) the obligation expression evaluates to any value and
+-- Returns `true` when (1) the obligation evaluates to the value the query asks for and
 -- (2) no ground path-condition assumption evaluates to `false`.
 -- Condition (2) rejects broken candidates: partial assignments from a timed-out
 -- solver where e.g. `toInt(a) = 73` is asserted but the candidate has `a = N0`.
 -- Quantified assumptions (bridge axioms) can't be evaluated and are skipped.
 private def validateNatModel
-    (obligation : Imperative.ProofObligation Core.Expression)
+    (obligation : Imperative.ProofObligation Core.Expression) (holds : Bool)
     (m : Imperative.SMT.Model Core.Expression.Ident) : Bool :=
   let model  := buildEvalModel m
   let defMap := buildDefMap obligation.assumptions
-  -- Require the obligation to evaluate to false: obligation.obligation is P (the
-  -- assertion being checked). The SMT query asserts NOT(P) looking for a model
-  -- where P fails. A valid counterexample has P = false in the candidate model.
-  -- Accepting VBool true (P holds) would promote a non-counterexample to .sat.
+  -- Require the obligation P (the assertion being checked) to evaluate to what the
+  -- query asks: false for the validity query, which asserts NOT(P) looking for a
+  -- counterexample, true for the satisfiability query (`holds`). Accepting the other
+  -- value would promote a candidate that is no model of the query.
   let obligationOk := match evalExpr model defMap obligation.obligation with
-    | some (EvalVal.VBool false) => true
+    | some (EvalVal.VBool b) => b == holds
     | _ => false
   let groundAssumptionsHold := obligation.assumptions.all fun path =>
     path.all fun entry =>
@@ -1744,7 +2117,8 @@ private def validateNatModel
 -- AbstractedPhase that promotes concrete-nat unknown candidates to counterexamples.
 private def natCandidatePhase : Core.AbstractedPhase where
   name := "natCandidateValidation"
-  getValidation := fun obligation => .modelToValidate (validateNatModel obligation)
+  getValidation := fun obligation => .modelToValidate fun holds m =>
+    if validateNatModel obligation holds m then some m else none
 
 open Lean.Parser in
 def verify
@@ -1763,15 +2137,15 @@ def verify
     | .error e =>
       throw <| IO.Error.userError (toString (e.format (some ictx.fileMap)))
     | .ok cp =>
-      -- Auto-inject the binary nat library when grammar-level nat/pos types are used.
-      let usesNatOrPos := coreProgUsesNatOrPos cp
-      let cp := withNatPreamble env.globalContext cp
+      -- Auto-inject the binary nat, pair and option libraries when grammar-level nat/pos types are used.
+      let cp := withDtPreambles env.globalContext cp
+
       -- Wire the nat candidate-validation phase whenever nat/pos types are in use.
       -- Intentionally NOT conditioned on a user nat/pos declaration (unlike
-      -- `withNatPreamble`): `prepend`-based programs put nat/pos into globalContext
+      -- `withDtPreambles`): `prepend`-based programs put nat/pos into globalContext
       -- but still need candidate validation. natCandidatePhase is a no-op for
       -- opaque/non-algebraic nat since termToLeanPos/Nat won't parse those model entries.
-      let usesGrammarNat := usesNatOrPos
+      let usesGrammarNat := coreProgUsesNatOrPos cp
       let externalPhases : List Core.AbstractedPhase :=
         if usesGrammarNat then [natCandidatePhase] else []
       -- `Core.verify` takes the procedure filter through `VerifyOptions`; a
@@ -1786,9 +2160,9 @@ def verify
       let decodeEntry (id : Core.Expression.Ident)
                       (e  : LExpr Core.CoreLParams.mono) :=
         match lExprToLeanNat e with
-        | some n => (id, LExpr.intConst () (natToInt n))
+        | some n => (id, LExpr.intConst booleLoc (natToInt n))
         | none   => match lExprToLeanPos e with
-          | some p => (id, LExpr.intConst () (posToInt p))
+          | some p => (id, LExpr.intConst booleLoc (posToInt p))
           | none   => (id, e)
       let decodeModel (results : Core.VCResults) : Core.VCResults :=
         results.map fun r =>

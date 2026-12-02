@@ -4,20 +4,23 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 -/
 module
 
-public import StrataBoole.Boole.Interpretation.Legacy.Runtime
-import all StrataBoole.Boole.Interpretation.Legacy.Runtime
-import all StrataBoole.Boole.Interpretation.Runtime
-public import Std.Internal.Do
+public import StrataBoole.Boole.Hoare.Expressions
+import all StrataBoole.Boole.Hoare.Expressions
+import all StrataBoole.Boole.Hoare.State
+public import Std.WP
 public meta import Std.Tactic.Do
 
 /-! Predicate transformers over Boole's state. A command may continue normally
 or exit to a label. Failed checks and invalid evaluations make its precondition
-false. A blocked assumption has no continuation to check. -/
+false. A blocked assumption has no continuation to check.
+These are proved transformer rules. Soundness with respect to the planned SOS
+is a separate, future theorem. -/
 
 public section
 namespace Strata.Boole.Hoare
+open Strata.Boole.Semantics
 
-open Std.Internal.Do
+open Std.WP
 
 abbrev Assertion := State → Prop
 
@@ -63,7 +66,7 @@ def withChanges (writes : List (Variable × ValueType)) (state : State) (post : 
   match writes with
   | [] => post state
   | (slot, sort) :: rest =>
-    ∀ v : sort.denote, withChanges rest (state.update slot ⟨sort, v⟩) post
+    ∀ v : sort.Carrier, withChanges rest (state.update slot ⟨sort, v⟩) post
 
 private theorem withChanges_mono (writes : List (Variable × ValueType)) (state : State)
     (h : ∀ s, P s → Q s) : withChanges writes state P → withChanges writes state Q := by
@@ -112,7 +115,7 @@ def assignState (target : Variable) (expression : Expression) (s : State) :
   let value ← expression s
   if previous.sort = value.sort then .ok (s.update target value) else .error .wrongType
 
-def initState (binding : Binding) (expression : Expression) (s : State) :
+def initState (binding : VarDecl) (expression : Expression) (s : State) :
     Except RuntimeError State := do
   if (s.locals.lookup binding.name).isSome then
     throw (.duplicateLocal binding.name)
@@ -184,7 +187,7 @@ theorem wp_eq (command : Transformer) (Q : Control → Assertion) (E : Prop) :
     wp command Q E = command.transform Q := rfl
 
 abbrev Triple (P : Assertion) (command : Transformer) (Q : Control → Assertion) : Prop :=
-  Std.Internal.Do.Triple command P Q False
+  Std.WP.Triple command P Q False
 
 @[spec] theorem skip_spec (Q : Control → Assertion) :
     Triple (Q none) Transformer.skip Q := ⟨fun _ h => h⟩

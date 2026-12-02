@@ -4,15 +4,18 @@
 
 This folder builds Hoare logic directly from the Boole AST. The aim is to
 let Boole develop as its own language while reusing its state and
-expression definitions, without adding an execution semantics for commands.
+expression definitions. The independent SOS is being developed separately;
+its soundness connection to these predicate transformers remains to be proved.
 
 A **predicate transformer** answers the question we start with in a Hoare
 proof. If we want a fact to hold **after** a command, what must hold
-**before** it? The compiler builds the transformer recursively from the AST.  
-Applying it to a postcondition computes the weakest precondition (WP).  
+**before** it? The compiler builds the transformer recursively from the AST.
+Applying it to a postcondition produces a sufficient verification condition.
+For annotated loops, this condition uses the supplied invariant and optional
+measure; it is not a claim of semantic weakestness or completeness.
 Plugging this into Lean's `vcgen`, with the registered Hoare rules, exposes the proof obligations.
 
-In line with Dijkstra's healthiness conditions, each transformer comes with a proof of monotonicity. If postcondition  
+In line with Dijkstra's healthiness conditions, each transformer comes with a proof of monotonicity. If postcondition
 `P` implies `Q` at every exit, then the weakest precondition for `P`
 implies the weakest precondition for `Q`.
 
@@ -117,10 +120,49 @@ havoc, conditionals, while loops, and labelled exits. Calls, for loops,
 choose, cover, quantifiers, compound types, and integer division and remainder
 are outside the current fragment.
 
-[Compatibility.lean](Compatibility.lean) states the intended guarantee
-for the Core bridge fragment. A Boole certificate implies Strata's
-`contractTriple` for the checked Core lowering. The bridge fragment is
-narrower than the verifier's supported language.
+## Semantic status and dependencies
+
+The old direct bridge to Strata's `contractTriple`, its Core-evaluator lifting
+lemmas, and its hand-written Core proof examples have been removed on this
+branch. The intended route is now:
+
+1. Define Boole’s SOS independently over the shared native carriers and state its relation to Core.
+2. Prove the Boole Hoare/compiler rules sound with respect to that SOS.
+3. Prove correspondence between Boole SOS and the actual checked Core lowering.
+
+Neither of the last two proofs is supplied by the current certificate API.
+`VerifiedSource` currently certifies the generated predicate-transformer
+condition, not an established SOS/Core correctness result.
+
+Hoare has its own `Values`, `Source`, `State`, and `Expressions` support modules.
+It no longer imports anything under `Boole/Interpretation/`; that folder is
+archived experimental work, outside this route's build dependencies. The native
+carriers include Lean `Nat`, Mathlib `Real` (`ℝ`), and Lean `String`.
+Hoare’s `real` is the full real-number type: procedure inputs, uninitialized
+locals, and havoc range over arbitrary reals, including irrationals. Decimal
+and fraction syntax embeds exact rationals into `ℝ`; it does not restrict the
+value domain to rational numbers.
+
+Mathlib is used deliberately for its proof library. Core instead uses
+`Strata.Util.Real`. Connecting the two requires a proved correspondence
+(an order-preserving field isomorphism preserving rational literals), then
+agreement of expression evaluation under the corresponding value/state relation.
+That correspondence, the natural-number domain conditions, and the string
+carrier agreement are still pending. No such theorem is assumed here.
+
+Real equality, comparisons, and division are noncomputable mathematical
+operations. The compiler still specializes concrete source syntax with `cbv`,
+stopping at expression/transformer boundaries; `boole_lift` exposes the
+resulting mathematical obligations for Mathlib tactics. Static rejection
+examples are checked by kernel proofs rather than native evaluation.
+General real values print as `<real>` rather than an attempted rational numeral.
+
+Real division generates a sufficient obligation that the divisor is nonzero.
+Core’s real models leave division by zero unspecified; the certificates must
+not rely on a chosen value for it. The `divisionByZero` expression-evaluation error
+makes that verification condition false; it is not a definition of Boole SOS
+execution. A zero denominator in `frac{n, d}` is rejected statically, matching
+the lowering.
 
 ## Sources
 
