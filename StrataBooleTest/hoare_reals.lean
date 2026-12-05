@@ -7,10 +7,11 @@ module
 import all StrataBoole.Boole.Hoare.Certificate
 import all StrataBoole.Boole.Hoare.Compile
 import all StrataBoole.Boole.Hoare.Rules
-import all StrataBoole.Boole.Hoare.Expressions
+import all StrataBoole.Boole.Expressions
+import all StrataBoole.Boole.State
 import all StrataBoole.Boole.Hoare.State
 import all StrataBoole.Boole.Hoare.Source
-import all StrataBoole.Boole.Semantics.Values
+import all StrataBoole.Boole.Values
 import StrataDDM.Integration.Lean.HashCommands
 import StrataBoole.Boole.Hoare.Reflect
 meta import StrataBoole.Boole.Hoare.Reflect
@@ -97,6 +98,24 @@ theorem globalChoice_correct : VerifiedSource (boole% globalChoice) "real_choice
   boole_vcgen
   grind
 
+-- A zero-input fallback avoids evaluating division in that branch.
+private def guardedDivision :=
+#strata
+program Boole;
+procedure guarded_division(a: real, b: real) returns (r: real)
+spec { ensures b == 0.0 || r * b == a; }
+{
+  if (b == 0.0) { r := 0.0; } else { r := a div b; }
+};
+#end
+
+theorem guarded_division_correct : VerifiedSource (boole% guardedDivision) "guarded_division" := by
+  boole_vcgen
+  all_goals simp_all
+  intro nonzero
+  boole_lift
+  simp_all
+
 private def invalid :=
 #strata
 program Boole;
@@ -132,7 +151,7 @@ example : ((prepareSource (boole% invalidFraction) "invalid_fraction").mapError
 open Lean in
 run_cmd do
   for name in [``maximum_correct, ``literals_correct, ``operations_correct,
-      ``globalChoice_correct, ``zero_division_rejected, ``false_sum_rejected] do
+      ``globalChoice_correct, ``guarded_division_correct, ``zero_division_rejected, ``false_sum_rejected] do
     if (← collectAxioms name).contains ``sorryAx then
       throwError "Real Hoare regression proof {name} depends on sorryAx"
 

@@ -7,11 +7,13 @@ module
 public import StrataBoole.Boole.SOS.SourceInterface
 public import StrataBoole.Verify
 public import Strata.Languages.Core.StatementSemantics
+public import Strata.DL.Imperative.BigStep.Sem
+import Strata.DL.Imperative.Logic.TraceInterpProps
+import all StrataBoole.Boole.SOS.Semantics
 import all StrataBoole.Verify
 
-/-! Unproved proposition declarations. The execution-correspondence goal is
-separate from a possible step-simulation proof strategy and from Hoare logic.
-No theorem, axiom, or admitted proof is introduced here. -/
+/-! Execution-correspondence goals and consequences of prefix correspondence.
+These are separate from Hoare logic. -/
 
 public section
 namespace Strata.Boole.SOS
@@ -22,7 +24,7 @@ open StrataDDM
 argument. This bundle is used only to state the bridge to Core's evaluator. -/
 abbrev CoreRuntime := Lambda.ModeledFactory Core.CoreLParams
 
-/-- Only this fragment's types have a bridge; unsupported types map to none. -/
+/-- Partial type embedding. Cases for other source domains remain to be added. -/
 def coreSort : ValueType → Option Lambda.LSort
   | .int => some .int
   | .bool => some .bool
@@ -50,13 +52,12 @@ structure CheckedLowering (source : StrataDDM.Program) (options : Core.VerifyOpt
 
 def CheckerErasureAgreement : Prop :=
   ∀ source options (lowering : CheckedLowering source options),
-    ProgramInFragment lowering.ast →
     lowering.unchecked.eraseAnnots = lowering.checked.eraseAnnots
 
 /-- Match native source values with their Core embeddings, including unbound
 names. Source and Core representations are deliberately not identified. -/
 def StoresRelated (runtime : CoreRuntime) (source : State) (target : Core.CoreStore) : Prop :=
-  ∀ name, match source.lookup name with
+  ∀ name, match source.lookup (.local name) with
     | none => target ⟨name, ()⟩ = none
     | some value => ∃ coreValue, ValuesRelated runtime value coreValue ∧
         target ⟨name, ()⟩ = some coreValue
@@ -88,12 +89,16 @@ def expressionContext (bindings : List VarDecl) : Strata.Boole.TranslateState :=
   { bvars := (bindings.map fun binding =>
       Lambda.LExpr.fvar Strata.Boole.booleLoc ⟨binding.name, ()⟩ none).toArray }
 
+/-- Value agreement applies where the source expression is defined. Partial
+operators also need lowering-definedness checks to transfer runtime safety;
+Core's totalized operator value is not a source error result. -/
 def ExpressionAgreement : Prop :=
   ∀ (runtime : CoreRuntime) (bindings : List VarDecl) (state : State) (target : Core.CoreStore)
     (expression : Boole.Expr) (sort : ValueType) (lowered : Core.Expression.Expr),
     runtime.factory = Core.Factory → state.WF bindings → StoresRelated runtime state target →
     ExprTyped bindings expression sort →
     (Strata.Boole.toCoreExpr expression).run' (expressionContext bindings) = .ok lowered →
+    Expression.Defined (expressionMeaning expression {}) state →
     ∀ value, EvalExpr state expression value ↔
       ∃ coreValue, ValuesRelated runtime value coreValue ∧
         Core.Expression.eval runtime target lowered = some coreValue
@@ -102,7 +107,7 @@ def ExpressionAgreement : Prop :=
 number of Core steps. The candidate machine relation is a parameter to prove
 properties of, not a supplied or assumed correspondence theorem. -/
 def StepCorrespondence (runtime : CoreRuntime) (table : String → Option Core.Procedure)
-    (related : Config → Core.CoreConfig → Prop) : Prop :=
+    (related : Configuration → Core.CoreConfig → Prop) : Prop :=
   ∀ source target events next, related source target → Step source events next →
     ∃ targetEvents targetNext, Core.CoreStepStarE table target targetEvents targetNext ∧
       TracesRelated runtime events targetEvents ∧ related next targetNext
@@ -110,15 +115,118 @@ def StepCorrespondence (runtime : CoreRuntime) (table : String → Option Core.P
 /-- All finite runs, including unfinished prefixes, preserve observations and
 current states. This statement does not prescribe a particular proof relation. -/
 def PrefixCorrespondence (runtime : CoreRuntime) (table : String → Option Core.Procedure)
-    (sourceStart : Config) (targetStart : Core.CoreConfig) : Prop :=
+    (sourceStart : Configuration) (targetStart : Core.CoreConfig) : Prop :=
   ∀ events final, Steps sourceStart events final →
     ∃ targetEvents targetFinal,
       Core.CoreStepStarE table targetStart targetEvents targetFinal ∧
       TracesRelated runtime events targetEvents ∧ EnvsRelated runtime final.state targetFinal.getEnv
 
+private theorem ConditionsRelated.evalBool {runtime : CoreRuntime} {source : Condition}
+    {target : Imperative.EventArg Core.Expression} (related : ConditionsRelated runtime source target)
+    {result : Bool} (eval : EvalExpr source.state source.expression (.bool result)) :
+    Core.Expression.eval target.factory target.store target.expr =
+      some (Lambda.SemValue.ofBool target.factory.model.tcInterp result) := by
+  obtain ⟨value, embedded, evaluated⟩ := (related.2.2 _).mp eval
+  have h : Lambda.SemValue.ofBool runtime.model.tcInterp result = value :=
+    Option.some.inj embedded
+  have factory : target.factory = runtime := related.1.1
+  exact evaluated.trans (by rw [factory, h])
+
+private theorem relatedAssertionEnd {runtime : CoreRuntime} {condition : Condition}
+    {prior : Trace} {events : Imperative.Trace Core.Expression}
+    (related : TracesRelated runtime (prior ++ [.assert condition]) events) :
+    ∃ targetPrior targetCondition, events = targetPrior ++ [.assert targetCondition] ∧
+      ConditionsRelated runtime condition targetCondition ∧
+      (AssumptionsHold prior →
+        Imperative.Trace.AssumptionsHold Core.Expression Imperative.BigStep.evalInterp () targetPrior) := by
+  induction prior generalizing events with
+  | nil =>
+    cases related with
+    | cons head tail =>
+      cases tail
+      rename_i target
+      cases target with
+      | assert targetCondition => exact ⟨[], targetCondition, rfl, head, by simp [Imperative.Trace.AssumptionsHold]⟩
+      | assume | cover => cases head
+  | cons source prior ih =>
+    cases related with
+    | cons head tail =>
+      obtain ⟨rest, targetCondition, rfl, matching, feasible⟩ := ih tail
+      rename_i target
+      refine ⟨target :: rest, targetCondition, rfl, matching, ?_⟩
+      intro assumptions
+      cases source <;> cases target <;> simp only [EventsRelated] at head
+      case assert.assert =>
+        exact (Imperative.Trace.assumptionsHold_cons_assert ..).mpr (feasible assumptions)
+      case assume.assume =>
+        exact (Imperative.Trace.assumptionsHold_cons_assume ..).mpr
+          ⟨head.evalBool assumptions.1, feasible assumptions.2⟩
+
+private theorem coreAssertionEndInvalid
+    {prior : Imperative.Trace Core.Expression} {condition : Imperative.EventArg Core.Expression}
+    (feasible : Imperative.Trace.AssumptionsHold Core.Expression Imperative.BigStep.evalInterp () prior)
+    (evaluatedFalse : Core.Expression.eval condition.factory condition.store condition.expr =
+      some (Imperative.HasBool.ffVal condition.factory)) :
+    ¬ Imperative.Trace.AssertionsValid Core.Expression Imperative.BigStep.evalInterp
+      (prior ++ [.assert condition]) := by
+  intro valid
+  have holds := (Imperative.Trace.AssertionsValid_iff_assertionsHoldIn _ _).mp valid ()
+  have falseCheck : ¬ Imperative.BigStep.evalInterp.holds () condition := by
+    intro trueCheck
+    exact Imperative.HasBool.ttVal_ne_ffVal condition.factory
+      (Option.some.inj (trueCheck.symm.trans evaluatedFalse))
+  apply falseCheck
+  clear valid falseCheck evaluatedFalse
+  induction prior with
+  | nil => exact holds.1
+  | cons event rest ih =>
+    cases event with
+    | assert _ => exact ih ((Imperative.Trace.assumptionsHold_cons_assert ..).mp feasible) holds.2
+    | assume _ =>
+      obtain ⟨holdsHead, holdsRest⟩ := (Imperative.Trace.assumptionsHold_cons_assume ..).mp feasible
+      exact ih holdsRest (holds holdsHead)
+    | cover _ => exact ih ((Imperative.Trace.assumptionsHold_cons_cover ..).mp feasible) holds
+
+/-- Prefix correspondence carries a stopped Boole assertion to the corresponding
+false Core event. The Core prefix may end in any configuration. -/
+theorem PrefixCorrespondence.assertionFailure
+    {runtime : CoreRuntime} {table : String → Option Core.Procedure}
+    {body : List Statement} {state : State} {targetStart : Core.CoreConfig}
+    (correspondence : PrefixCorrespondence runtime table (entryConfig body state) targetStart)
+    {events : Trace} {condition : Condition}
+    (run : Steps (entryConfig body state) events
+      ⟨.assertion_failure condition.expression condition.label, condition.state⟩) :
+    ∃ targetPrior targetCondition targetFinal,
+      Core.CoreStepStarE table targetStart (targetPrior ++ [.assert targetCondition]) targetFinal ∧
+      ConditionsRelated runtime condition targetCondition ∧
+      Core.Expression.eval targetCondition.factory targetCondition.store targetCondition.expr =
+        some (Imperative.HasBool.ffVal targetCondition.factory) ∧
+      (AssumptionsHold events →
+        ¬ Imperative.Trace.AssertionsValid Core.Expression Imperative.BigStep.evalInterp
+          (targetPrior ++ [.assert targetCondition])) := by
+  obtain ⟨prior, rfl, evaluatedFalse⟩ := run.entryAssertionFailureTrace
+  obtain ⟨targetEvents, targetFinal, execution, traces, _⟩ := correspondence _ _ run
+  obtain ⟨targetPrior, targetCondition, rfl, matching, feasible⟩ := relatedAssertionEnd traces
+  have targetFalse := matching.evalBool evaluatedFalse
+  refine ⟨targetPrior, targetCondition, targetFinal, execution, matching, targetFalse, ?_⟩
+  intro assumptions
+  have priorFeasible : AssumptionsHold prior := by
+    suffices ∀ earlier : Trace,
+        AssumptionsHold (earlier ++ [.assert condition]) → AssumptionsHold earlier from
+      this prior assumptions
+    intro earlier
+    induction earlier with
+    | nil => exact fun _ => trivial
+    | cons event rest ih =>
+      intro h
+      cases event with
+      | assert _ => exact ih h
+      | assume _ => exact ⟨h.1, ih h.2⟩
+  exact coreAssertionEndInvalid (feasible priorFeasible) targetFalse
+
 def CompletionCorrespondence (runtime : CoreRuntime) (table : String → Option Core.Procedure)
-    (sourceStart : Config) (targetStart : Core.CoreConfig) : Prop :=
-  ∀ events final, Steps sourceStart events (.terminal final) →
+    (sourceStart : Configuration) (targetStart : Core.CoreConfig) : Prop :=
+  ∀ events final, Steps sourceStart events ⟨.terminal, final⟩ →
     ∃ targetEvents targetFinal,
       Core.CoreStepStarE table targetStart targetEvents (.terminal targetFinal) ∧
       TracesRelated runtime events targetEvents ∧ EnvsRelated runtime final targetFinal
@@ -139,11 +247,13 @@ def coreStart (body : Core.Statements) (environment : Imperative.Env Core.Expres
   .stmt (.block "" body #[]) environment
 
 /-- HEADLINE STATEMENT, not a proved theorem. It concerns actual checked code,
-all consistent Core runtimes, and typed source entries. Core's Hoare entry gates and contract
-correctness are separate matters and are not premises or promised conclusions. -/
+all consistent Core runtimes, and typed source entries. Execution and embeddings
+are still incomplete, so this is a future target, not a claim of present language
+coverage. In particular, its progress conjunct needs additional execution rules.
+Core's contract correctness is separate and is not a premise or conclusion. -/
 def AdequacyStatement : Prop :=
   ∀ (source : StrataDDM.Program) (options : Core.VerifyOptions)
-    (lowering : CheckedLowering source options), ProgramInFragment lowering.ast →
+    (lowering : CheckedLowering source options),
     ∀ procedure, ProcedureInProgram lowering.ast procedure →
     ∀ (runtime : CoreRuntime), runtime.factory = lowering.checked.factoryBeforeProcedure procedure.name →
     ∀ state, state.WF (procedure.inputs ++ procedure.outputs) →
@@ -152,9 +262,9 @@ def AdequacyStatement : Prop :=
       HeadersRelated procedure target ∧ target.body = .structured body false ∧
       EnvsRelated runtime state environment ∧
       PrefixCorrespondence runtime lowering.checked.findProcByString?
-        (entryConfig procedure.body state) (coreStart body environment) ∧
+        (entryConfig (readBlock procedure.body) state) (coreStart body environment) ∧
       CompletionCorrespondence runtime lowering.checked.findProcByString?
-        (entryConfig procedure.body state) (coreStart body environment) ∧
-      Progress (entryConfig procedure.body state)
+        (entryConfig (readBlock procedure.body) state) (coreStart body environment) ∧
+      Progress (entryConfig (readBlock procedure.body) state)
 
 end Strata.Boole.SOS

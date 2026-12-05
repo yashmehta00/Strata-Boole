@@ -134,9 +134,16 @@ Neither of the last two proofs is supplied by the current certificate API.
 `VerifiedSource` currently certifies the generated predicate-transformer
 condition, not an established SOS/Core correctness result.
 
-Hoare has its own `Values`, `Source`, `State`, and `Expressions` support modules.
-It no longer imports anything under `Boole/Interpretation/`; that folder is
-archived experimental work, outside this route's build dependencies. The native
+`Boole/Values.lean`, `Boole/State.lean`, and `Boole/Expressions.lean` now provide
+one shared value/state foundation and mathematical expression operations for
+Hoare and SOS. Hoare's source frontend performs static and contract-access checks;
+its statement compiler builds predicate transformers over the shared state.
+`Hoare/State.lean` contains procedure entry helpers. Hoare has no separate
+expression evaluator or runtime state type; its compiler constructs the shared
+read-only expression meanings.
+The future tagless command interpretation can use the same expression functions.
+Nothing imports `Boole/Interpretation/`; that folder is archived experimental
+work, outside this route's build dependencies. The native
 carriers include Lean `Nat`, Mathlib `Real` (`ℝ`), and Lean `String`.
 Hoare’s `real` is the full real-number type: procedure inputs, uninitialized
 locals, and havoc range over arbitrary reals, including irrationals. Decimal
@@ -159,9 +166,9 @@ General real values print as `<real>` rather than an attempted rational numeral.
 
 Real division generates a sufficient obligation that the divisor is nonzero.
 Core’s real models leave division by zero unspecified; the certificates must
-not rely on a chosen value for it. The `divisionByZero` expression-evaluation error
-makes that verification condition false; it is not a definition of Boole SOS
-execution. A zero denominator in `frac{n, d}` is rejected statically, matching
+not rely on a chosen value for it. The shared `divisionByZero` expression-evaluation error makes the verification
+condition false. SOS reports the same failure explicitly as `Config.error`, and
+its runtime-safety property requires errors to be unreachable on feasible runs. A zero denominator in `frac{n, d}` is rejected statically, matching
 the lowering.
 
 ## Sources

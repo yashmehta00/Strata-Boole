@@ -1,328 +1,218 @@
-# Reading the Boole SOS
+# Boole small-step operational semantics
 
-This folder defines execution for an int/bool fragment and states its intended
-correspondence with checked Core. **The correspondence is not proved.** The
-statements are propositions, with no new axioms or admitted proofs.
+## Things to add
 
-Read `Language.lean`, then `Semantics.lean`. `SourceInterface.lean` selects bodies
-from real Boole programs. `Adequacy.lean` alone introduces Core semantic types.
+- Motivations 
+- What this will allow us to prove (adequacy)
+- Boole AST (currently an adapter, eventually we will own) - explain this is for greatly enhanced readability and ultimately ownership. We just change the format of the Boole.Expr and Boole.Statement 
+- Expression evaluation shared by SOS and denotational as we eval expressions atomically so it's the same across semantics. Also be used by Hoare. Mention that Strata does this too, reusing the denoteExpr for operational semantics.
+- Same with our notion of Value and State 
+- For Value and State and maybe also ExprEval give a .tex-like formulation of what's going on. Clean textbook type thing to show clearly what the semantics are. 
+- Then move to the actual Step relation of one configuration to the next (with the event trace). Follow Cornell and other notes' style. Clearly explain what the Step configuration includes. Potentially introduce this earlier on before moving to the primitives of Expression eval and Values / store themselves, and then going into teh actual function (explaining each step type) afterward
+- Write the limitations: Currently we do not handle memory (this would change our store configuratino to include both a variablenames -> loc (in memory) and loc -> value), but this will be important for handling languages with pointer manipulation and such.
+  - Immediate things to add soon: supporting globals modification , procedure calls/returns i.e. stepping inside procedures, and other control flow incl. `havoc`, constrained choice, for-loops, ...
+  -
 
-```sh
-lake build StrataBoole.Boole.SOS.Adequacy
+This directory defines source execution and unproved statements relating it to
+checked Core. The development is incomplete: missing rules have not been given a
+meaning merely by deleting syntax-coverage predicates. There is no second grammar
+or family of coverage flags alongside the real Boole AST.
+
+## Files and values
+
+- `../Values.lean`: shared native `ValueType`, `ValueType.Carrier`, `Value`, and
+`VarDecl` definitions in `Strata.Boole.Semantics`.
+- `../State.lean`: one shared store/state and named local/global references.
+- `../Expressions.lean`: mathematical operations and the expression denotation.
+- `Language.lean`: expression typing and the operational evaluation relation.
+- `Semantics.lean`: statement configurations, transitions, and observations.
+- `SourceInterface.lean`: views of real source procedure declarations.
+- `Adequacy.lean`: the actual frontend pipeline and future correspondence goals.
+
+Built-in meanings are fixed. Integers and Booleans use Lean's types, and reals
+use Mathlib's `Real`. The source semantics takes no Core model or factory.
+Opaque types or unspecified functions may eventually need a source interpretation;
+that should be designed for those features rather than inherited from Core.
+
+A `Value` contains a type code and a payload in its carrier. A `VarDecl` contains
+only a name and declared type. Hoare and SOS share these definitions but retain
+separate execution and proof rules. Sharing carriers does not establish Hoare
+soundness or lowering correctness.
+
+## States and scope
+
+`Store` is an ordered association list of name/value pairs. A single shared
+`State` contains current `locals`, current `globals`, and immutable entry
+`snapshots` used by `old`. Hoare and SOS import the same definitions, not aliases
+for independently defined states. Ordinary local/global updates preserve the
+other stores and entry history. This data foundation does not add statement
+rules for procedure calls or global lowering to SOS.
+
+`State.lookup` and `State.update` take named references: `.local name` or
+`.global name`. `State.declare` appends a local. The shared expression frontend
+resolves the current AST's binding indices to names before calling `State.lookup`.
+The index convention does not appear in the operational evaluation relation.
+`VarDecl.ofEntry` and `State.bindings` forget local payloads. `State.WF` compares
+that projection with independent local declarations and requires distinct names.
+It imposes no restriction on which native value domains may occur. A complete
+global-state typing specification is still future work.
+
+Scope boundaries live in `Control.scope`. Each scope records the names present
+on entry. Exiting it removes new locals while retaining current
+values of outer bindings. For example, entering with `x = 4`, assigning `x = 5`,
+and declaring `temporary = true` leaves `x = 5`. Shadowing is currently rejected
+by declaration freshness premises; supporting it needs an explicit binding design.
+
+## Expression judgments
+
+`ExprTyped bindings expression type` is the source typing judgment under
+construction. Its inference rules use the shared `readExpr` decoder and cover
+the current typing subset, including real literals and real arithmetic.
+
+`Expressions.lean` defines `Expression := State → Except RuntimeError Value` and
+pure denotations for constants, reads, unary/binary operations, conditionals, and
+`old`. `readExpr` converts the outer node of the generated AST to a `Expr`
+view, grouping different spellings of an operation into the same case. Its
+child expressions are the original AST subtrees. `expressionMeaning expression names` recurses on those children and applies the shared expression operations.
+`names` supplies the DDM context for global references. Local indices are
+resolved against the state's binding order before reading by name. A future
+tagless command interpreter can use these same read-only expression functions.
+The native mathematical operations may be noncomputable, particularly for reals.
+Statement rules propagate expression errors as SOS fault steps.
+
+The operational interface is just the graph of this shared meaning:
+
+```lean
+def EvalExpr (state : State) (expression : Boole.Expr) (value : Value) : Prop :=
+  expressionMeaning expression {} state = .ok value
 ```
 
-## Fixed mathematical meaning, not a source model
+The current statement SOS uses an empty free-name context; threading a program's
+global context through its execution rules belongs to the pending global/call
+work. The shared evaluator already accepts an explicit context. Failed evaluation
+cannot establish `EvalExpr`. Statement transitions continue to use the relation;
+they do not implement expression evaluation a second time. Evaluation is atomic
+relative to statement steps and does not modify state.
 
-The first fragment has no abstract types or uninterpreted functions. It needs
-no choice of mathematical interpretation:
+Hoare's static frontend still checks types, name resolution, and contract access
+restrictions and constructs the same shared expression functions. There is no
+separate Hoare expression evaluator. Procedure-entry helpers remain in
+`Hoare/State`; mathematical state and expression operations live in the shared
+modules. Sharing them does not prove Hoare soundness against SOS.
 
-```text
-int values       = Lean Int
-bool values      = Lean Bool
-integer addition = Lean integer addition
-Boolean negation = Lean Boolean negation
-```
+## Steps and observations
 
-There is no source `Runtime`, factory, type-constructor interpretation, or
-residual-type-variable valuation. For example:
+`Step before events after` relates two configurations and the events emitted in
+one transition. A `Configuration` pairs the current `State` with `Control`.
+Control represents a statement, a list of statements, an outcome, or pending
+work in a sequence or scope. An inner step passes its updated state back to the
+enclosing sequence or scope.
 
-```text
-EvalExpr state expression value
-Step before observations after
-```
+`readStatement` exposes the source statement forms used by the step rules.
+It recursively decodes source blocks before execution, with a missing `else`
+becoming an empty branch and `*` becoming a guard with no expression. Each statement rule groups its possible outcomes after the
+conditions they share.
 
-`EvalExpr` does not consult Core or lower the expression to execute it. `Step`
-still permits nondeterministic transitions: an uninitialized integer can receive
-any integer, and a `*` guard permits either Boolean. This is nondeterminism within
-fixed language meaning, not a choice of what integer addition means.
+Assignment requires an existing target, an evaluated RHS, and preservation of the
+value's type. Initialization requires a fresh name and agreement with the decoded
+declared type. An uninitialized declaration admits any value of that type.
+A deterministic guard evaluates a Boolean expression. For `*`, either Boolean is
+allowed. A true loop guard schedules a scoped body and then the original loop;
+a false guard completes the loop. Loops use no fuel and need no divergence value.
+Invariants and decreases annotations are not executed by these rules.
 
-### Mathematical-library policy
-
-Use Lean core's types when they supply the intended mathematical domain, and
-Mathlib's established definitions and proof library for domains Lean core does
-not supply. In particular, **Boole real values will use Mathlib `Real` (`ℝ`)**,
-not rationals as a substitute and not a second construction of the reals.
-The existing Hoare real carrier already follows that choice.
-
-Reals remain outside this SOS fragment. Adding them requires extending the source
-types/values and operations, and proving their relation to Core's real carrier.
-It does not require making real arithmetic configurable by a model.
-
-Body-defined functions should obtain their meaning from source definitions.
-An abstract interpretation is appropriate only when Boole explicitly supports
-opaque types or uninterpreted functions. Such an interpretation should supply
-carriers/typed functions for those declared abstract symbols, with an explicit
-condition that their specifications hold. It should not choose builtin meanings.
-There is no empty placeholder interpretation in this implementation.
-
-Unresolved type variables are not admitted by the current fragment. Genuine
-polymorphism will need an explicit instantiation design; Core's residual-variable
-valuation has not become Boole policy.
-
-## Types, values, and changing state
-
-`Strata.Boole.Semantics.Values` is the shared foundation for SOS and Hoare.
-`ValueType` names source domains, while `ValueType.Carrier` assigns their native
-Lean meanings: `int` maps to `Int`, `bool` to `Bool`, and `real` to Mathlib's
-`Real`. A `Value` contains `sort : ValueType` and `data : sort.Carrier`.
-The convenient value patterns are:
-
-```text
-Value.int 4
-Value.bool true
-```
-
-The tag lets a single store contain variables of both types. It does not create
-another mathematical integer/Boolean domain. No value carries a Core model tag.
-The shared universe retains Hoare's other domains, but `TypeInFragment`, source
-type readers, expression rules, and well-formed SOS states restrict this SOS to
-integers and Booleans. Sharing carriers does not add execution rules for reals.
-
-A `VarDecl` records a declaration, such as `(x, int)`. `State` records current
-bindings, such as `(x, Value.int 4)`. `State.WF` checks distinct names and that
-names, order, and value types match the declarations, and remain in the fragment. A declaration and a current value
-are different information, even though both have a type associated with them.
-
-State uses an ordered list because Boole's AST references locals by binding
-position (`bvar 0` is the most recently bound local). Core's lowerer converts
-those references to names, so its function-based store needs no binding order.
-
-Assignment updates an existing name and preserves its type. Declaration appends
-a fresh binding. On scope exit, updated entry variables survive and new block
-locals disappear. A scope frame saves only the entry names; it does not save old
-values or roll back assignments. For example, entering with `x = 4`, assigning
-`x = 5`, and declaring `temporary = true` leaves `x = 5` after scope exit.
-
-
-### Why these pieces are separate
-
-There is only one runtime store: `State.locals`. A separate `Store` record would
-add no information in this fragment. `VarDecl` belongs to the static context used
-by expression typing and procedure interfaces. `ValueType` describes a domain;
-`Value` carries an inhabitant of that domain. `Value.sort` is its type field.
-`VarDecl.ofEntry` projects a runtime entry to its name and current type;
-`State.bindings` applies that projection across the local store. `State.WF`
-compares the projection with an independently supplied static context. It does not store a
-second copy of the values or run as an extra execution step.
-
-An ordered association list lets one representation serve both variable forms
-in the existing AST: expressions read binding positions, while assignments name
-their targets. A function from names to values alone would lose binding order;
-a separate position-to-name environment would restore it with more bookkeeping.
-The current fragment rejects shadowing and duplicate active names. A stack of
-bindings or distinct variable identities would need an explicit design if
-shadowing is added. References and address aliasing would likewise require
-revisiting whether a distinct location store is needed.
-
-This division has close precedents. Isabelle's
-[typed IMP](https://isabelle.in.tum.de/library/HOL/HOL-IMP/Types.html) separately
-has tagged integer/real values, type codes, a state, a value-to-type function,
-and a state-typing predicate. It uses a name-indexed state because its variable
-syntax is named. CompCert's
-[Clight](https://compcert.org/doc/html/compcert.cfrontend.Clight.html) distinguishes
-addressable locals in memory from temporaries that map directly to values. Its
-extra memory/environment machinery addresses C features absent here.
-
-### What carries over from the earlier interpretation
-
-The earlier `Interpretation/Runtime.lean` already used an association-list store,
-updates that preserve its domain and order, and scope exit that preserves the
-current values of outer variables. Those are representation choices useful for
-SOS as well; they do not require command denotations.
-
-Its `Interpretation/Types.lean` also paired a type code with a payload in a native
-Lean carrier. The shared foundation now uses that carrier-family design, with
-Mathlib's `Real` rather than the old interpretation's `Rat`. SOS and Hoare use
-exactly the same `ValueType`, `Value`, and `VarDecl` declarations; no conversion
-between separate source value universes is needed. Their state records and
-execution rules remain distinct and their soundness connection is still future
-work. Nothing imports the archived interpreter to obtain these definitions.
-
-## Pure expressions
-
-`UnaryOp` and `BinaryOp` are closed enumerations of source primitives. Their
-argument/result types and `apply` functions define fixed native meanings.
-For example:
-
-```text
-BinaryOp.intAdd.apply (Value.int 4) (Value.int 1) = some (Value.int 5)
-BinaryOp.intAdd.apply (Value.int 4) (Value.bool true) = none
-```
-
-Equality rules relate a Boolean result to mathematical equality or inequality;
-there is no global executable `DecidableEq Value`. This accommodates mathematical
-carriers such as reals and functions without changing the int/bool fragment.
-
-The source syntax decoders select these operations from the real Boole AST.
-They contain no Core operator names or factory lookup. Typing and evaluation
-share those decoders, so there is one table of supported syntax.
-
-`ExprTyped bindings expression type` asks whether an expression is well typed under
-the supplied declarations, without concrete variable values. `EvalExpr state
-expression value` describes its value in a particular state. Typing checks both
-branches of a conditional; evaluation selects one. These judgments are not
-redundant.
-
-`ExprInFragment` is derived from `ExprTyped`, not another inductive grammar. It
-requires that some int/bool context can type the expression. Typing in the actual
-executing context remains a separate condition. Evaluation stays relational,
-although the supported pure expressions have deterministic native operations.
-
-## Configurations and statement execution
-
-A state alone cannot say which statement runs next. A `Config` contains that
-work and its control-flow context:
-
-| Case | Purpose | Core counterpart |
-|---|---|---|
-| `statement` | Execute one source AST statement | `Config.stmt` |
-| `statements` | Begin an ordered statement list | `Config.stmts` |
-| `terminal` | This computation has finished | `Config.terminal` |
-| `scope` | Finish an inner computation and remove its locals | `Config.block` |
-| `seq` | Finish an inner computation, then execute the rest | `Config.seq` |
-
-Exits/calls are not supported, so no unused exit labels or call environment are
-carried. `Step` includes ordinary statement rules and silent scope/sequence
-bookkeeping. `Steps` connects arbitrarily many transitions and appends their
-observations chronologically. There is no fuel bound or fabricated terminal
-value for an infinite loop.
-
-For `x := x + 1; assert x == 5`, starting with `x = 4`:
-
-```text
-start the list
-→ run the assignment while remembering the assertion
-→ evaluate x + 1 to Value.int 5 and update x
-→ resume the remaining list
-→ record the assertion with the snapshot x = 5
-→ finish the list
-```
-
-A true loop guard schedules a scoped body followed by the original loop. A false
-guard finishes the loop. Invariants/measures are proof annotations, not executed
-checks in this SOS, matching Core's statement execution.
-
-## Assertions and assumptions
-
-A `Condition` captures an expression, its state snapshot, and optional explicit
-label. Later updates must not change the meaning of that earlier check. `Event`
-distinguishes assertions from assumptions; `Trace` is an alias for a list.
-
-Like Core, raw steps record these events and continue. The logical reading is:
+Assertions and assumptions first evaluate their Boolean expression. Successful
+evaluation emits a `Condition` containing the expression, current state snapshot,
+and optional label. A true assertion completes normally. A false assertion
+records the expression and label in `Control.assertion_failure`. The configuration
+keeps the state at failure. The step that fails drops enclosing sequences and
+scopes along with their pending work. Both Boolean values of an assumption allow raw
+execution to continue. A false assumption rules out subsequent checks on that
+path when interpreting the trace. Expression errors lead to `Control.error`
+with an empty event list. `Condition.Holds` means the captured expression
+mathematically evaluates to true. Trace validity is ordered:
 
 ```text
 valid(assert P :: rest) = P holds AND valid(rest)
 valid(assume P :: rest) = P holds IMPLIES valid(rest)
 ```
 
-Thus `assert false; assume false` has a violation before the assumption, while
-`assume false; assert false` has an excluded suffix. `AssertionSafe` requires
-valid observations on every finite prefix, even before a continuing loop.
-`Progress` is the unproved claim that reachable configurations finish or have
-a successor. Neither property definition establishes a program correctness result.
+Thus a later false assumption cannot erase an earlier assertion failure.
+`Steps` includes zero steps and every finite prefix, accumulating emitted events.
+`AssertionSafe` checks those observations. `RuntimeSafe` excludes error outcomes
+on executions whose recorded assumptions hold; `Safe` requires both properties.
+`Progress` permits normal completion, assertion failure, runtime errors, or another step. These are
+properties to prove, not established theorems.
 
-## Source views and the Core bridge
+## Partial division and runtime errors
 
-`Procedure` holds only the source name, bindings, and original body. Header readers
-extract these fields; `ProcedureDeclaration` ties the view to a real declaration
-and supported body. `ProgramInFragment` prevents ignoring unsupported globals,
-functions, axioms, or other declarations.
+Evaluated real/natural division by zero returns `.error .divisionByZero`, never a
+quotient. Mathlib reals remain the value carrier; their internally total division
+is used only after a nonzero check. `Expression.Defined` describes successful
+expression evaluation. `Expression.safeDivideReal` exposes a total Lean-level
+`Option Real` API: `none` at zero and `some quotient` otherwise. It is not a new
+Boole grammar production; an object-language result-returning API can be layered
+on it when that language interface is added.
 
-`CheckedLowering` records successful parsing, unchecked lowering, and the actual
-checking pipeline. The unchecked program is retained for the checker-erasure
-statement; the headline target is the checked program.
+`EvalExprError` is the error graph of `expressionMeaning`. Expression errors in an
+initializer, assignment, guard, assertion, or assumption produce an explicit
+`Control.error`; sequences and scopes propagate the error without executing
+pending statements. A failed assignment leaves the state unchanged. An error
+inside an assertion or assumption is not recorded as a false Boolean condition.
+Earlier false assumptions exclude later raw error traces through `RuntimeSafe`.
 
-**Core's model appears only on the bridge side.** `CoreRuntime` abbreviates its
-`Lambda.ModeledFactory`. That bundle includes a factory, a consistent mathematical
-model, and a residual-type-variable valuation. Those are Core evaluation
-parameters, not arguments to Boole evaluation or transitions.
+Hoare uses this same partial evaluator: a reachable error makes the verification
+condition false. A real-division reduction exposes the obligation `b ≠ 0`.
+Conditional expressions evaluate only the selected arm, so a fallback branch
+can accept zero inputs without evaluating division. Regression proofs cover
+unguarded errors, error propagation, and a verified guarded division procedure.
 
-`coreSort` and `toCoreValue` are partial: they return `some` only for integers
-and Booleans, and `none` for unsupported shared domains. `ValuesRelated` requires
-a successful embedding. No two evaluation failures count as corresponding values.
-Within the fragment, payloads are preserved while adding Core's tags:
+## Procedure interfaces and Core correspondence
 
-```text
-Value.int n  ↦ some (SemValue.ofInt coreRuntime.model.tcInterp n)
-Value.bool b ↦ some (SemValue.ofBool coreRuntime.model.tcInterp b)
-```
+A `Procedure` view holds its name, input/output declarations, and original body.
+Header readers decode those fields. `ProcedureDeclaration` relates the view to an
+actual AST declaration without checking its body or specifications for coverage.
+`ProcedureInProgram` records membership. These views are not a replacement AST.
 
-`StoresRelated` requires every bound source value to embed successfully into
-the corresponding Core binding; unbound source names correspond to absent Core
-bindings. Unsupported source values cannot disappear as absent Core bindings. `EnvsRelated` also checks
-which Core runtime is used. Event relations compare kinds, snapshots, explicit
-labels, and source/Core expression results using this embedding.
+`CheckedLowering` records successful parsing, lowering, and the actual checker
+pipeline. `CoreRuntime` and the partial type/value embeddings occur only in the
+bridge. An embedding must succeed to relate values: two failures do not count as
+agreement, and an unmapped bound value cannot become an absent Core binding.
+State and event relations preserve values, snapshots, labels, and observations.
 
-`ExpressionAgreement` is stated for the existing expression lowerer, with native
-source evaluation on one side and Core evaluation on the other. It must be
-proved using agreement of Core's consistent builtin interpretation with Lean's
-fixed operations. No assumed primitive-agreement theorem is inserted.
+`ExpressionAgreement` relates a defined source expression and its actual lowering.
+The source-definedness premise is necessary for partial operations: a Core value
+at zero is not an implementation of the source's error. Transferring absence of
+runtime errors from Core verification will require corresponding definedness
+checks in lowering. Those checks and their proof remain pending.
+`StepCorrespondence` allows one source step to match any finite number of Core
+steps. `PrefixCorrespondence` handles all finite source executions, including
+unfinished ones; `CompletionCorrespondence` also requires Core completion.
+`PrefixCorrespondence.assertionFailure` derives a matching Core prefix ending
+with the false assertion event. If the source assumptions hold, the matching
+Core trace violates assertion validity. The Core prefix can end in any
+configuration.
+`AdequacyStatement` packages these obligations and source progress after the real
+frontend pipeline. It is an unproved future target. Missing rules, typing results,
+and native/Core embeddings must be supplied before it can establish full coverage.
+The failure consequence assumes prefix correspondence for the entry configuration.
 
-`AdequacyStatement` says every typed source entry, after successful checking,
-can be matched against the real checked Core body under every consistent Core
-runtime for that body. Finite prefixes preserve observations and corresponding
-current states. Source completion can be matched by Core completion with related
-values. Source progress is included separately.
+## Remaining dependencies and pending rules
 
-`StepCorrespondence` is a possible proof ingredient about a candidate machine
-relation. Using it will also require initialization, state agreement, and
-completion arguments. Neither it nor the headline statement is proved.
+Source rules use Boole's generated AST. Its grammar currently imports Core's
+syntax, including declaration/scope annotations; the source SOS does not use
+Core's evaluator, store, model, or transition relation. `bvar`, source ranges, and
+AST generation are generic DDM infrastructure. Removing grammar coupling requires
+a separate shared-grammar extraction or independent Boole grammar.
 
-### Remaining Core dependencies
+`Adequacy.lean` intentionally mentions Core and imports the actual lowerer/checker.
+It is the correspondence boundary and is not imported by source execution rules.
+Core's statement SOS uses `Expression.eval`, a mathematical function implemented
+via `LExpr.denoteEval`. This differs from Strata's executable fuel-based
+`LExpr.eval`; neither is called by Boole's source `EvalExpr` relation.
 
-The source value foundation imports Mathlib, not Core. `Language.lean`,
-`Semantics.lean`, and `SourceInterface.lean` do not use Core value domains,
-evaluators, stores, models, or transitions. They do depend transitively on Core's
-grammar: `Boole.lean` generates the AST from `Grammar.lean`, which imports Core's
-DDM grammar and says `import Core` in the dialect. The resulting constructors
-are Boole AST constructors; SOS assigns their meaning independently. Binding
-indices, source ranges, and AST utilities are shared DDM infrastructure, not
-Core execution semantics.
-
-Removing that grammar dependency requires either extracting a neutral shared
-grammar of expressions/types/bindings and making both dialects import it, or
-making Boole's grammar self-contained. Prefer the shared syntax layer where
-syntax is genuinely common. This is a grammar/generator migration with parser,
-quotation, and lowering compatibility checks, not an SOS-only import edit. Do
-not introduce a second executable AST and an unproved decoder just to hide the
-current dependency.
-
-`Adequacy.lean` intentionally imports the actual lowerer/checker and Core SOS.
-Its Core-specific dependencies are `CoreRuntime`, semantic values and sorts,
-stores/environments, events/traces, program/procedure types, and configurations
-and finite-step relations. Those belong at the bridge boundary: an adequacy
-statement about Core must mention Core. Keep source modules independent of this
-file; if a stricter folder boundary is wanted, move it to a dedicated lowering
-correctness folder without changing the source definitions. Core's Hoare gates
-and `contractTriple` are not part of this draft's source semantics or goal.
-
-## Complete datatype/judgment inventory
-
-| Declaration | Role |
-|---|---|
-| `ValueType`, `ValueType.Carrier` | Shared source domains and their native Lean carriers |
-| `Value` | A shared type code and payload in its native carrier |
-| `VarDecl` | A shared static name/type declaration |
-| `State` | Ordered current bindings |
-| `UnaryOp`, `BinaryOp` | Closed source primitives with fixed meanings |
-| `ExprTyped` | Declarative source expression typing |
-| `EvalExpr` | Source expression evaluation |
-| `StatementInFragment` | The supported-statement boundary |
-| `Condition` | A captured check and its state |
-| `Event` | Assertion versus assumption |
-| `Config` | Current work, pending work, and scopes |
-| `Step`, `Steps` | One transition and finite transition sequences |
-| `Procedure` | The source entry interface and original body |
-| `ProcedureDeclaration` | Connection to a real supported declaration |
-| `CheckedLowering` | Evidence connecting the three frontend stages |
-
-The added source value/type and operation tags replace imported Core semantic
-representations; they do not add configurable mathematical worlds. List, block,
-and statement aliases do not introduce replacement program syntax.
-
-The fragment still excludes calls, globals, exits, `havoc`, constrained choice,
-`for`, user functions, quantifiers, non-scalar types, naturals, reals, strings,
-bitvectors, integer division/modulo, and multiple-name local declarations.
-Requires/ensures syntax is restricted to the expression fragment; contracts are
-not executed or proved correct here. Existing Hoare certificates are not yet
-connected to this SOS.
+Calls, globals, exits, explicit havoc, constrained choice, for-loops, user
+functions, quantifiers, and further literal/operator/type cases are pending.
+There is no source model yet for opaque types or unspecified functions. Core
+embedding for Mathlib reals is also pending. Contracts are not executed by the
+source step rules; Hoare soundness against SOS remains separate proof work.

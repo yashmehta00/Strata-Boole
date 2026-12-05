@@ -38,32 +38,21 @@ def readOutputs : Option (BooleDDM.MonoDeclList SourceRange) → Option (List Va
   | none => some []
   | some declarations => readOutputDeclarations declarations
 
-def SpecInFragment : Option (BooleDDM.Spec SourceRange) → Prop
-  | none => True
-  | some (.spec_mk _ elements) => ∀ element ∈ elements.val.toList,
-      match element with
-      | .requires_spec _ _ _ e | .ensures_spec _ _ _ e => ExprInFragment e
-      | .modifies_spec .. => False
-
-/-- Link the source view to the real declaration. Header decoding and fragment
-checks remain explicit. No contract correctness is asserted. -/
+/-- Connect the source view to a real declaration, without screening its body
+or specifications. Header decoding remains explicit; execution rules and typing
+are separate. No contract correctness or execution completeness is asserted. -/
 inductive ProcedureDeclaration : BooleDDM.Command SourceRange → Procedure → Prop where
   | boole : readParameters inputs = some ins → readOutputs outputs.val = some outs →
-      SpecInFragment specs.val → BlockInFragment body →
       ProcedureDeclaration
         (.boole_procedure r name ⟨tr, none⟩ inputs outputs ⟨dr, none⟩ specs ⟨br, some body⟩)
         ⟨name.val, ins, outs, body⟩
-  | inherited : readParameters inputs = some ins → SpecInFragment specs.val → BlockInFragment body →
+  | inherited : readParameters inputs = some ins →
       ProcedureDeclaration
         (.command_procedure r ⟨ar, none⟩ name ⟨tr, none⟩ inputs specs ⟨orr, none⟩ ⟨br, some body⟩)
         ⟨name.val, ins, [], body⟩
 
 def programCommands : Boole.Program → List (BooleDDM.Command SourceRange)
   | .prog _ commands => commands.val.toList
-
-/-- No globals, functions, axioms, or datatypes are silently ignored. -/
-def ProgramInFragment (program : Boole.Program) : Prop :=
-  ∀ command ∈ programCommands program, ∃ procedure, ProcedureDeclaration command procedure
 
 def ProcedureInProgram (program : Boole.Program) (procedure : Procedure) : Prop :=
   ∃ command ∈ programCommands program, ProcedureDeclaration command procedure

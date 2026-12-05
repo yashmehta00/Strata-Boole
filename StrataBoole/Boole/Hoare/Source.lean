@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 module
 
 public import StrataBoole.Boole
-public import StrataBoole.Boole.Semantics.Values
+public import StrataBoole.Boole.State
 import Strata.Util.Tactics
 import all StrataDDM.AST
 
@@ -20,12 +20,6 @@ open StrataDDM
 -- without requiring callers to import all of the DDM implementation.
 @[cbv_eval] private theorem global_nameOf (context : GlobalContext) (index : FreeVarIndex) :
     context.nameOf? index = (context.vars[index]?).map Prod.fst := rfl
-
-/-- Global and local variables occupy different source stores. -/
-inductive Variable where
-  | global (name : String)
-  | local (name : String)
-  deriving DecidableEq, Repr
 
 /-- An individual specification clause, used by the Hoare compiler. -/
 structure Clause (E : Type) where

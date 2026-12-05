@@ -5,10 +5,11 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 module
 
 public import StrataBoole.Boole.Hoare.Compile
-import all StrataBoole.Boole.Hoare.Expressions
+import all StrataBoole.Boole.Expressions
+import all StrataBoole.Boole.State
 import all StrataBoole.Boole.Hoare.State
 import all StrataBoole.Boole.Hoare.Source
-import all StrataBoole.Boole.Semantics.Values
+import all StrataBoole.Boole.Values
 import all StrataBoole.Boole.Hoare.Compile
 import all StrataBoole.Boole.Hoare.Rules
 public meta import Lean
@@ -157,10 +158,10 @@ macro "boole_lift" location:location : tactic => `(tactic|
       Transformer.scope, Transformer.step, Transformer.assignState, Transformer.initState,
       Transformer.arbitrary, Transformer.assertion, Transformer.assumption,
       Transformer.branch, Transformer.loop, Transformer.loopHead, Transformer.decreases,
-      withChanges, test, clausesHold, Holds, binary, binaryValue_int, binaryValue_bool,
+      withChanges, test, clausesHold, Holds, Expression.binary, Expression.evalBinary, binaryValue_int, binaryValue_bool,
       binaryValue_nat, binaryValue_bitvec, binaryValue_real, binaryValue_string,
       Prepared.entryState, Prepared.postcondition, initialState, bindValues, Expression.read,
-      Expression.old, Expression.unary, Expression.realConstant, decimal_toRat, fraction_decode, Rat.cast_def,
+      Expression.old, Expression.unary, Expression.unaryValue, Expression.constant, rationalReal, Rat.cast_def,
       Expression.conditional, State.lookup, State.update, Store.lookup, Store.update,
       Store.restrict, Value.int, Value.bool, Value.nat, Value.bitvec, Value.string, Value.real,
       ValueType.Carrier, bind, pure, Except.instMonad, Except.bind, Except.pure] $location:location)

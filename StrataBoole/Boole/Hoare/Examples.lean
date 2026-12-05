@@ -8,10 +8,11 @@ module
 import all StrataBoole.Boole.Hoare.Certificate
 import all StrataBoole.Boole.Hoare.Compile
 import all StrataBoole.Boole.Hoare.Rules
-import all StrataBoole.Boole.Hoare.Expressions
+import all StrataBoole.Boole.Expressions
+import all StrataBoole.Boole.State
 import all StrataBoole.Boole.Hoare.State
 import all StrataBoole.Boole.Hoare.Source
-import all StrataBoole.Boole.Semantics.Values
+import all StrataBoole.Boole.Values
 import all StrataDDM.AST
 import StrataDDM.Integration.Lean.HashCommands
 import StrataBoole.Boole.Hoare.Reflect

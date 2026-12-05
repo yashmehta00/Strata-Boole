@@ -4,8 +4,9 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 -/
 module
 
-public import StrataBoole.Boole.Hoare.Expressions
-import all StrataBoole.Boole.Hoare.Expressions
+public import StrataBoole.Boole.Expressions
+import all StrataBoole.Boole.Expressions
+import all StrataBoole.Boole.State
 import all StrataBoole.Boole.Hoare.State
 public import Std.WP
 public meta import Std.Tactic.Do
