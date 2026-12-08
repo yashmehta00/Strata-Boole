@@ -4,7 +4,9 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 -/
 module
 
-public import StrataBoole.Boole.SOS.SourceInterface
+public import StrataBoole.Boole.SOS.Semantics
+public import StrataBoole.Boole.Typing
+public import StrataBoole.Boole.AST.ASTAdapter
 public import StrataBoole.Verify
 public import Strata.Languages.Core.StatementSemantics
 public import Strata.DL.Imperative.BigStep.Sem
@@ -18,6 +20,8 @@ These are separate from Hoare logic. -/
 public section
 namespace Strata.Boole.SOS
 open Strata.Boole.Semantics
+open Strata.Boole.Typing
+open Strata.Boole.AST (readExpr readProgram Procedure Statement)
 open StrataDDM
 
 /-- A Core-only evaluation parameter. Source execution has no runtime/model
@@ -94,11 +98,12 @@ operators also need lowering-definedness checks to transfer runtime safety;
 Core's totalized operator value is not a source error result. -/
 def ExpressionAgreement : Prop :=
   ∀ (runtime : CoreRuntime) (bindings : List VarDecl) (state : State) (target : Core.CoreStore)
-    (expression : Boole.Expr) (sort : ValueType) (lowered : Core.Expression.Expr),
+    (sourceExpr : Boole.Expr) (expression : Boole.AST.Expr) (sort : ValueType) (lowered : Core.Expression.Expr),
     runtime.factory = Core.Factory → state.WF bindings → StoresRelated runtime state target →
-    ExprTyped bindings expression sort →
-    (Strata.Boole.toCoreExpr expression).run' (expressionContext bindings) = .ok lowered →
-    Expression.Defined (expressionMeaning expression {}) state →
+    readExpr { locals := (bindings.map VarDecl.name).reverse } sourceExpr = .ok expression →
+    ExprTyped bindings [] expression sort →
+    (Strata.Boole.toCoreExpr sourceExpr).run' (expressionContext bindings) = .ok lowered →
+    Expression.Defined (expressionMeaning expression) state →
     ∀ value, EvalExpr state expression value ↔
       ∃ coreValue, ValuesRelated runtime value coreValue ∧
         Core.Expression.eval runtime target lowered = some coreValue
@@ -191,10 +196,10 @@ private theorem coreAssertionEndInvalid
 false Core event. The Core prefix may end in any configuration. -/
 theorem PrefixCorrespondence.assertionFailure
     {runtime : CoreRuntime} {table : String → Option Core.Procedure}
-    {body : List Statement} {state : State} {targetStart : Core.CoreConfig}
-    (correspondence : PrefixCorrespondence runtime table (entryConfig body state) targetStart)
+    {body : List Statement} {state : State} {label : Option String} {targetStart : Core.CoreConfig}
+    (correspondence : PrefixCorrespondence runtime table (entryConfig body state label) targetStart)
     {events : Trace} {condition : Condition}
-    (run : Steps (entryConfig body state) events
+    (run : Steps (entryConfig body state label) events
       ⟨.assertion_failure condition.expression condition.label, condition.state⟩) :
     ∃ targetPrior targetCondition targetFinal,
       Core.CoreStepStarE table targetStart (targetPrior ++ [.assert targetCondition]) targetFinal ∧
@@ -254,17 +259,19 @@ Core's contract correctness is separate and is not a premise or conclusion. -/
 def AdequacyStatement : Prop :=
   ∀ (source : StrataDDM.Program) (options : Core.VerifyOptions)
     (lowering : CheckedLowering source options),
-    ∀ procedure, ProcedureInProgram lowering.ast procedure →
+    ∀ program, readProgram lowering.ast source.globalContext = .ok program →
+    ∀ procedure body, AST.Command.procedure procedure ∈ program.commands →
+    procedure.body = some body →
     ∀ (runtime : CoreRuntime), runtime.factory = lowering.checked.factoryBeforeProcedure procedure.name →
     ∀ state, state.WF (procedure.inputs ++ procedure.outputs) →
-    ∃ (target : Core.Procedure) (body : Core.Statements) (environment : Imperative.Env Core.Expression),
+    ∃ (target : Core.Procedure) (coreBody : Core.Statements) (environment : Imperative.Env Core.Expression),
       lowering.checked.findProcByString? procedure.name = some target ∧
-      HeadersRelated procedure target ∧ target.body = .structured body false ∧
+      HeadersRelated procedure target ∧ target.body = .structured coreBody false ∧
       EnvsRelated runtime state environment ∧
       PrefixCorrespondence runtime lowering.checked.findProcByString?
-        (entryConfig (readBlock procedure.body) state) (coreStart body environment) ∧
+        (entryConfig body state (some procedure.name)) (coreStart coreBody environment) ∧
       CompletionCorrespondence runtime lowering.checked.findProcByString?
-        (entryConfig (readBlock procedure.body) state) (coreStart body environment) ∧
-      Progress (entryConfig (readBlock procedure.body) state)
+        (entryConfig body state (some procedure.name)) (coreStart coreBody environment) ∧
+      Progress (entryConfig body state (some procedure.name))
 
 end Strata.Boole.SOS

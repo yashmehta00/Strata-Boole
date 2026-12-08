@@ -61,6 +61,12 @@ structure Value where
 @[expose, match_pattern] def Value.real (value : _root_.Real) : Value := ⟨.real, value⟩
 @[expose, match_pattern] def Value.bitvec (width : Nat) (value : BitVec width) : Value := ⟨.bitvec width, value⟩
 
+/-- Named references distinguish local and global variables. -/
+inductive Variable where
+  | global (name : String)
+  | local (name : String)
+  deriving DecidableEq, Repr
+
 /-- A static source declaration, independent of any current runtime value. -/
 structure VarDecl where
   name : String

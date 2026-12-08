@@ -12,12 +12,6 @@ for `old`; ordinary updates change only current local/global bindings. -/
 public section
 namespace Strata.Boole.Semantics
 
-/-- Named references distinguish local and global variables. -/
-inductive Variable where
-  | global (name : String)
-  | local (name : String)
-  deriving DecidableEq, Repr
-
 /-- A finite source store. Source scoping and procedure entry ensure unique names. -/
 abbrev Store := List (String × Value)
 
@@ -42,6 +36,10 @@ structure State where
   snapshots : Store := []
   deriving Repr
 
+/-- Capture the values visible at entry to the current procedure. -/
+@[expose] def State.captureEntrySnapshots (state : State) (modified : List String) : State :=
+  { state with snapshots := state.globals.filter (fun (name, _) => modified.contains name) }
+
 /-- Read one source slot without changing the state. -/
 def State.lookup (state : State) : Variable → Option Value
   | .global name => state.globals.lookup name
@@ -58,12 +56,13 @@ inductive RuntimeError where
   | duplicateLocal (name : String)
   | wrongType
   | divisionByZero
-  | unknownBoundVariable (index : Nat)
   | unsupportedExpression
+  | invalidCall (procedure : String)
+  | functionPrecondition (function : String)
   deriving Repr
 
 
-/-- Append a local; execution rules enforce freshness and type agreement. -/
+/-- Append a local with its current value. -/
 def State.declare (state : State) (name : String) (value : Value) : State :=
   { state with locals := state.locals ++ [(name, value)] }
 

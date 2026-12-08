@@ -147,6 +147,16 @@ example : ((prepareSource (boole% invalidFraction) "invalid_fraction").mapError
     CompileError.message) = .error "fracLit: denominator must be non-zero" := by
   cbv
 
+-- The Hoare compiler uses the source precondition scope even for a hand-built AST.
+example : (compileAST {
+    commands := [.global ⟨"g", .int⟩ default, .procedure {
+      name := "bad_precondition", inputs := [], outputs := [], body := some []
+      specs := [.modifies ["g"] default, .requires
+        (.binary .eq .int (.old .int (.variable (.global "g"))) (.literal (.int 0)))
+        none false default] }]
+    }).isOk = false := by
+  cbv
+
 -- Kernel-checked regression proofs may use classical reasoning, never admissions.
 open Lean in
 run_cmd do

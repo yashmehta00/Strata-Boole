@@ -37,9 +37,10 @@ def ProgramData.findProcedure (program : ProgramData E S) (name : String) :
 def initialState (globals : List VarDecl) (procedure : ProcedureData E S)
     (input : Invocation) (outputs : List Value) : State :=
   let globalStore := bindValues globals input.globals
-  { globals := globalStore
-    locals := bindValues procedure.inputs input.arguments ++ bindValues procedure.outputs outputs
-    snapshots := globalStore.filter (fun (name, _) => procedure.contract.modifies.contains name) }
+  let state : State :=
+    { globals := globalStore
+      locals := bindValues procedure.inputs input.arguments ++ bindValues procedure.outputs outputs }
+  state.captureEntrySnapshots procedure.contract.modifies
 
 def readValues (bindings : List VarDecl) (store : Store) : Option (List Value) :=
   bindings.mapM fun binding => store.lookup binding.name

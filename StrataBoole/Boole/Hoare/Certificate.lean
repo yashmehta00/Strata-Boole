@@ -5,7 +5,10 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 module
 
 public import StrataBoole.Boole.Hoare.Compile
+public import StrataBoole.Boole.AST.ASTAdapter
+import all StrataBoole.Boole.AST.ASTAdapter
 import all StrataBoole.Boole.Expressions
+import all StrataBoole.Boole.AST.BooleAST
 import all StrataBoole.Boole.State
 import all StrataBoole.Boole.Hoare.State
 import all StrataBoole.Boole.Hoare.Source
@@ -19,6 +22,7 @@ public meta import Lean
 public section
 namespace Strata.Boole.Hoare
 open Strata.Boole.Semantics
+open Strata.Boole.AST (rationalReal)
 
 open scoped Std.WP
 
@@ -28,12 +32,24 @@ structure Prepared where
   globals : List VarDecl
   procedure : Procedure
 
-noncomputable def prepare (source : Boole.Program) (names : GlobalContext) (name : String) :
+/-- Compatibility entry point for programs coming from today's parser. -/
+noncomputable def compile (source : Boole.Program) (names : GlobalContext) :
+    Except CompileError CompiledProgram := do
+  let program ← (AST.readProgram source names).mapError fun error => ⟨error.range, error.message⟩
+  compileAST program
+
+private def selectProcedure (program : CompiledProgram) (name : String) :
     Except CompileError Prepared := do
-  let program ← compile source names
   let some proc := program.findProcedure name
     | throw ⟨default, s!"Unknown procedure '{name}'"⟩
   return ⟨program.globals, proc⟩
+
+noncomputable def prepareAST (program : AST.Program) (name : String) : Except CompileError Prepared := do
+  selectProcedure (← compileAST program) name
+
+noncomputable def prepare (source : Boole.Program) (names : GlobalContext) (name : String) :
+    Except CompileError Prepared := do
+  selectProcedure (← compile source names) name
 
 /-- The reflected source AST and the name context needed to resolve free variables. -/
 structure Source where
@@ -110,6 +126,10 @@ generated Hoare obligations. -/
 def Verified (source : Boole.Program) (names : GlobalContext) (name : String) : Prop :=
   checked (prepare source names name)
 
+/-- Verify a procedure in the same AST used by the operational semantics. -/
+def VerifiedAST (program : AST.Program) (name : String) : Prop :=
+  checked (prepareAST program name)
+
 /-- Convenience entry point for a reflected `#strata` Boole program. -/
 def VerifiedSource (source : Source) (name : String) : Prop :=
   Verified source.ast source.names name
@@ -119,6 +139,11 @@ theorem verified_iff {source : Boole.Program} {names : GlobalContext} {name : St
     Verified source names name ↔ ∃ p, prepare source names name = .ok p ∧ p.Valid := by
   unfold Verified
   cases prepare source names name <;> simp [checked]
+
+theorem verifiedAST_iff {program : AST.Program} {name : String} :
+    VerifiedAST program name ↔ ∃ p, prepareAST program name = .ok p ∧ p.Valid := by
+  unfold VerifiedAST
+  cases prepareAST program name <;> simp [checked]
 
 theorem verifiedSource_iff {source : Source} {name : String} :
     VerifiedSource source name ↔ ∃ p, prepareSource source name = .ok p ∧ p.Valid :=
@@ -131,7 +156,7 @@ elab "boole_prepare" : tactic => do
   withMainContext do
     let target ← getMainTarget
     let some result := target.app1? ``checked
-      | throwError "expected Hoare.Verified or Hoare.VerifiedSource"
+      | throwError "expected Hoare.Verified, Hoare.VerifiedSource, or Hoare.VerifiedAST"
     if result.isAppOf ``Except.error then
       let error := result.appArg!
       let message ← Meta.withTransparency .all
@@ -160,7 +185,8 @@ macro "boole_lift" location:location : tactic => `(tactic|
       Transformer.branch, Transformer.loop, Transformer.loopHead, Transformer.decreases,
       withChanges, test, clausesHold, Holds, Expression.binary, Expression.evalBinary, binaryValue_int, binaryValue_bool,
       binaryValue_nat, binaryValue_bitvec, binaryValue_real, binaryValue_string,
-      Prepared.entryState, Prepared.postcondition, initialState, bindValues, Expression.read,
+      Prepared.entryState, Prepared.postcondition, initialState, State.captureEntrySnapshots,
+      bindValues, Expression.read,
       Expression.old, Expression.unary, Expression.unaryValue, Expression.constant, rationalReal, Rat.cast_def,
       Expression.conditional, State.lookup, State.update, Store.lookup, Store.update,
       Store.restrict, Value.int, Value.bool, Value.nat, Value.bitvec, Value.string, Value.real,

@@ -7,7 +7,9 @@ module
 public import StrataBoole.Boole.Hoare.Rules
 public import StrataBoole.Boole.Hoare.State
 public import StrataBoole.Boole.Hoare.Source
+import StrataBoole.Boole.Typing
 import all StrataBoole.Boole.Expressions
+import all StrataBoole.Boole.AST.BooleAST
 import all StrataBoole.Boole.State
 import all StrataBoole.Boole.Hoare.State
 import all StrataBoole.Boole.Hoare.Source
@@ -19,6 +21,7 @@ the transformer to determine which variables a loop can change. -/
 public section
 namespace Strata.Boole.Hoare
 open Strata.Boole.Semantics
+open Strata.Boole.AST (UnaryOp BinaryOp)
 
 open StrataDDM
 
@@ -27,10 +30,6 @@ noncomputable section
 
 private def scalar : ValueType → Bool
   | .bool | .int | .nat | .real | .string | .bitvec _ => true
-  | _ => false
-
-private def numeric : ValueType → Bool
-  | .int | .nat | .real | .bitvec _ => true
   | _ => false
 
 private structure TypedExpr where
@@ -107,100 +106,54 @@ private def typedBinary (range : SourceRange) (op : BinaryOp) (result operand : 
     (a b : TypedExpr) : CompileM TypedExpr := do
   return ⟨result, Expression.binary op (← a.expect operand range) (← b.expect operand range)⟩
 
-private structure ReadContext where
-  /-- In requires, these slots are in the binder stack but unavailable to read. -/
-  requiresOutputs : Option (List String) := none
-  old : Bool := false
+private def checkSort (range : SourceRange) (sort : ValueType) : CompileM Unit := do
+  unless scalar sort do reject range s!"Unsupported Hoare type: {repr sort}"
 
-private def read (range : SourceRange) (context : ReadContext) (slot : Variable)
-    (binding : VarDecl) : CompileM TypedExpr := do
-  match slot with
-  | .local _ =>
-    if (context.requiresOutputs.getD []).contains binding.name then
-      reject range s!"Output '{binding.name}' is unavailable in requires"
-  | .global _ =>
-    if context.old && context.requiresOutputs.isSome && (← get).modifies.contains binding.name then
-      reject range s!"old({binding.name}) is unavailable in requires"
-  let eval := Expression.read slot
-  return ⟨binding.sort, if context.old then Expression.old eval else eval⟩
+private def addLocal (range : SourceRange) (binding : VarDecl) : CompileM Unit := do
+  checkSort range binding.sort
+  fresh range binding
+  modify fun scope => { scope with locals := scope.locals ++ [binding] }
 
-private def exprReadError (e : Boole.Expr) (range : SourceRange) : ExprReadError → CompileError
-  | .unknownGlobal index => ⟨range, s!"Unknown free-variable index {index}"⟩
-  | .zeroDenominator => ⟨range, "fracLit: denominator must be non-zero"⟩
-  | .unsupported => ⟨range, s!"Unsupported Hoare expression: {repr e}"⟩
-
-private def exprSort (e : Boole.Expr) (range : SourceRange) (op : Option BinaryOp)
-    (annotation : Boole.Type) : CompileM ValueType := do
-  if op == some .mod then
-    throw (exprReadError e default .unsupported)
-  let sort ← sourceSort annotation
-  if op == some .div && sort != .real then
-    reject range "Only real infix division is supported by Hoare verification"
-  return sort
-
-private def unaryResult (op : UnaryOp) (sort : ValueType) (range : SourceRange) :
-    CompileM ValueType :=
-  match op, sort with
-  | .intToNat, .int => pure .nat
-  | .natToInt, .nat => pure .int
-  | .not, .bool => pure .bool
-  | .neg, .int | .neg, .real | .neg, .bitvec _ => pure sort
-  | .neg, _ => reject range s!"Negation is unsupported at {repr sort}"
-  | _, _ => reject range s!"Unary operator {repr op} is unsupported at {repr sort}"
-
-private def binaryResult (op : BinaryOp) (sort : ValueType) (range : SourceRange) :
-    CompileM ValueType := do
-  match op with
-  | .eq | .ne | .and | .or | .implies | .iff => return .bool
-  | .add | .sub | .mul | .div | .mod | .lt | .le | .gt | .ge =>
-    unless numeric sort do
-      reject range s!"Arithmetic is unsupported at {repr sort}"
-    match op with
-    | .lt | .le | .gt | .ge => return .bool
-    | _ => return sort
-
-private def expr (e : Boole.Expr) (context : ReadContext := {}) : CompileM TypedExpr := do
-  let scope ← get
-  let node := readExprWith (fun range op ty => (exprSort e range op ty).run' scope)
-    (exprReadError e) scope.names e
-  match _decoded : node with
-  | .error err => throw err
-  | .ok (_, .literal value) => return literal value
-  | .ok (range, .global name) =>
-    let some binding := findBinding name scope.globals | reject range s!"Unknown global '{name}'"
-    read range context (.global name) binding
-  | .ok (range, .local index) =>
-    let some binding := scope.locals.reverse[index]?
-      | reject range s!"Unknown bound-variable index {index}"
-    read range context (.local binding.name) binding
-  | .ok (range, .unary op sort operand) =>
-    let result ← unaryResult op sort range
-    return ⟨result, Expression.unary op (← (← expr operand context).expect sort range)⟩
-  | .ok (range, .binary op sort left right) =>
-    let result ← binaryResult op sort range
-    typedBinary range op result sort (← expr left context) (← expr right context)
-  | .ok (range, .conditional sort guard yes no) =>
+private def expr (e : AST.Expr) (unavailableUnderOld : List String := []) : CompileM TypedExpr := do
+  match e with
+  | .literal value _ => return literal value.toValue
+  | .variable reference range =>
+    let binding ← lookupBinding range reference
+    return ⟨binding.sort, Expression.read reference⟩
+  | .symbol _ range | .apply _ _ range =>
+    reject range "Function and constant expressions are unsupported by Hoare verification"
+  | .unary op sort operand range =>
+    let some result := Typing.unaryResult op sort |
+      reject range s!"Unary operator {repr op} is unsupported at {repr sort}"
+    return ⟨result, Expression.unary op (← (← expr operand unavailableUnderOld).expect sort range)⟩
+  | .binary op sort left right range =>
+    let some result := Typing.binaryResult op sort |
+      reject range s!"Binary operator {repr op} is unsupported at {repr sort}"
+    typedBinary range op result sort (← expr left unavailableUnderOld) (← expr right unavailableUnderOld)
+  | .conditional sort guard yes no range =>
+    checkSort range sort
     return ⟨sort, Expression.conditional
-      (← (← expr guard context).expect .bool range)
-      (← (← expr yes context).expect sort range)
-      (← (← expr no context).expect sort range)⟩
-  | .ok (range, .old annotation operand) =>
-    let sort ← sourceSort annotation
-    return ⟨sort, ← (← expr operand { context with old := true }).expect sort range⟩
-termination_by sizeOf e
-decreasing_by all_goals exact readExprWith_child_lt _decoded (by simp [Expr.children])
+      (← (← expr guard unavailableUnderOld).expect .bool range)
+      (← (← expr yes unavailableUnderOld).expect sort range)
+      (← (← expr no unavailableUnderOld).expect sort range)⟩
+  | .old sort operand range =>
+    checkSort range sort
+    let value ← withScope do
+      modify fun scope => { scope with globals := Typing.globalsUnderOld scope.globals unavailableUnderOld }
+      (← expr operand unavailableUnderOld).expect sort range
+    return ⟨sort, Expression.old value⟩
+termination_by structural e
 
-private def boolean (range : SourceRange) (e : Boole.Expr) (context : ReadContext := {}) :
-    CompileM Expression := do
-  (← expr e context).expect .bool range
+private def boolean (e : AST.Expr) (unavailableUnderOld : List String := []) : CompileM Expression := do
+  (← expr e unavailableUnderOld).expect .bool e.range
 
-private def guardExpr : BooleDDM.ExprOrNondet SourceRange → CompileM (Option Expression)
-  | .condDet range e => some <$> boolean range e
-  | .condNondet _ => pure none
-
-private def measureExpr : Option (BooleDDM.Measure SourceRange) → CompileM (Option Expression)
+private def guardExpr : Option AST.Expr → CompileM (Option Expression)
+  | some e => some <$> boolean e
   | none => pure none
-  | some (.measure_mk range e) => do return some (← (← expr e).expect .int range)
+
+private def measureExpr : Option AST.Expr → CompileM (Option Expression)
+  | none => pure none
+  | some e => some <$> (do (← expr e).expect .int e.range)
 
 /-- Read source clause conditions in their declared order. -/
 @[cbv_opaque] def clausesHold (clauses : List (Clause Expression)) (s : State) : Prop :=
@@ -208,10 +161,9 @@ private def measureExpr : Option (BooleDDM.Measure SourceRange) → CompileM (Op
   | [] => True
   | c :: rest => Obligation c.label (Holds c.condition s) ∧ clausesHold rest s
 
-private def invariants : BooleDDM.Invariants SourceRange → CompileM (List (Clause Expression))
-  | .nilInvariants _ => pure []
-  | .consInvariants range label e rest => do
-    return ⟨sourceLabel range label.val, false, ← boolean range e⟩ :: (← invariants rest)
+private def invariants (clauses : List AST.Invariant) : CompileM (List (Clause Expression)) :=
+  clauses.mapM fun clause => do
+    return ⟨sourceLabel clause.range clause.label, false, ← boolean clause.condition⟩
 
 private abbrev Writes := List (Variable × ValueType)
 
@@ -222,181 +174,159 @@ private structure Compiled where
 private def Compiled.seq (first second : Compiled) : Compiled :=
   ⟨first.command.seq second.command, (first.writes ++ second.writes).eraseDups⟩
 
-private def writable (readOnly : List String) (range : SourceRange) (name : String) :
+private def writable (readOnly : List String) (range : SourceRange) (target : Variable) :
     CompileM (Variable × ValueType) := do
-  if readOnly.contains name then reject range s!"Input '{name}' is read-only"
-  resolveVariable range name true
+  let binding ← lookupBinding range target
+  unless Typing.writeAllowed readOnly (← get).modifies target do
+    match target with
+    | .local name => reject range s!"Input '{name}' is read-only"
+    | .global name => reject range s!"Global '{name}' is not in this procedure's modifies clause"
+  return (target, binding.sort)
 
 mutual
-  private def stmt (s : BooleDDM.Statement SourceRange) (readOnly : List String) :
-      CompileM Compiled := do
+  private def stmt (s : AST.Statement) (readOnly : List String) : CompileM Compiled := do
     match s with
-    | .initStatement range _ ty name e =>
+    | .initialize binding e source =>
       let rhs ← expr e
-      let binding ← addLocal range name.val ty
-      return ⟨.step (Transformer.initState binding (← rhs.expect binding.sort range)), []⟩
-    | .varStatement range _ declarations =>
-      let mut command := Transformer.skip
-      for .bind_mk _ name _ ty in bindings declarations do
-        let binding ← addLocal range name.val ty
-        let init := Transformer.arbitrary fun (value : binding.sort.Carrier) =>
-          .step (Transformer.initState binding (fun _ => .ok ⟨binding.sort, value⟩))
-        command := command.seq init
-      return ⟨command, []⟩
-    | .assign range _ _ (.lhsIdent _ name) e =>
-      let target ← writable readOnly range name.val
-      let rhs ← (← expr e).expect target.2 range
+      addLocal source.range binding
+      return ⟨.step (Transformer.initState binding (← rhs.expect binding.sort source.range)), []⟩
+    | .declare binding source =>
+      addLocal source.range binding
+      return ⟨.arbitrary (fun (value : binding.sort.Carrier) =>
+        .step (Transformer.initState binding (fun _ => .ok ⟨binding.sort, value⟩))), []⟩
+    | .assign target e source =>
+      let target ← writable readOnly source.range target
+      let rhs ← (← expr e).expect target.2 source.range
       return ⟨.step (Transformer.assignState target.1 rhs), [target]⟩
-    | .havoc_statement range _ name =>
-      let target ← writable readOnly range name.val
+    | .havoc target source =>
+      let target ← writable readOnly source.range target
       let command := Transformer.arbitrary fun (value : target.2.Carrier) =>
         .step (Transformer.assignState target.1 (fun _ => .ok ⟨target.2, value⟩))
       return ⟨command, [target]⟩
-    | .assert range annotations label e =>
-      if annotations.val.isSome then
-        reject range "Assertion metadata is unsupported by Hoare verification"
-      return ⟨.assertion (sourceLabel range label.val) (← boolean range e), []⟩
-    | .assume range _ _ e =>
-      return ⟨.assumption (← boolean range e), []⟩
-    | .if_statement _ _ guard yes no =>
+    | .assert e label source =>
+      unless source.attributes.isEmpty do
+        reject source.range "Assertion metadata is unsupported by Hoare verification"
+      return ⟨.assertion (sourceLabel source.range label) (← boolean e), []⟩
+    | .assume e _ _ =>
+      return ⟨.assumption (← boolean e), []⟩
+    | .branch guard yes no _ =>
       let guard ← guardExpr guard
       let yes ← block yes readOnly
-      let no ← match no with
-        | .else0 _ => pure { command := .skip }
-        | .else1 _ body => block body readOnly
+      let no ← if no.isEmpty then pure { command := .skip } else block no readOnly
       return ⟨.branch guard yes.command no.command, (yes.writes ++ no.writes).eraseDups⟩
-    | .while_statement _ _ guard measure invs body =>
+    | .loop guard body spec _ =>
       let guard ← guardExpr guard
-      let measure ← measureExpr measure.val
-      let invariant := clausesHold (← invariants invs)
+      let measure ← measureExpr spec.decreases
+      let invariant := clausesHold (← invariants spec.invariants)
       let body ← block body readOnly
       return ⟨.loop body.writes guard invariant measure body.command, body.writes⟩
-    | .block_statement range _ name body =>
+    | .block body name source =>
       let compiled ← withScope do
-        if (← get).labels.contains name.val then
-          reject range s!"Block label '{name.val}' shadows an enclosing label"
-        modify fun scope => { scope with labels := name.val :: scope.labels }
+        if (← get).labels.contains name then
+          reject source.range s!"Block label '{name}' shadows an enclosing label"
+        modify fun scope => { scope with labels := name :: scope.labels }
         block body readOnly
-      return { compiled with command := .block name.val compiled.command }
-    | .call_statement range .. => reject range "Procedure calls are unsupported by Hoare verification"
-    | .exit_statement range _ name =>
-      unless (← get).labels.contains name.val do reject range s!"Unbound exit label '{name.val}'"
-      return ⟨.exit name.val, []⟩
-    | _ => reject default s!"Unsupported Hoare statement: {repr s}"
-  termination_by sizeOf s
+      return { compiled with command := .block name compiled.command }
+    | .exit name source =>
+      unless (← get).labels.contains name do reject source.range s!"Unbound exit label '{name}'"
+      return ⟨.exit name, []⟩
+    | .call _ _ _ source => reject source.range "Procedure calls are unsupported by Hoare verification"
+    | .choose _ _ _ source => reject source.range "Constrained choice is unsupported by Hoare verification"
+    | .cover _ _ source => reject source.range "Cover statements are unsupported by Hoare verification"
+  termination_by 2 * sizeOf s
 
-  private def stmts (ss : List (BooleDDM.Statement SourceRange)) (readOnly : List String) :
+  private def stmts (ss : List AST.Statement) (readOnly : List String) :
       CompileM Compiled := do
     match ss with
     | [] => return { command := .skip }
     | [s] => stmt s readOnly
-    -- Keep the patterns disjoint: `cbv` cannot discharge the overlap condition
-    -- generated by a catch-all `s :: rest` after the singleton case.
     | s :: next :: rest =>
       let first ← stmt s readOnly
       return first.seq (← stmts (next :: rest) readOnly)
-  termination_by sizeOf ss
+  termination_by 2 * sizeOf ss
 
-  private def block (b : BooleDDM.Block SourceRange) (readOnly : List String) : CompileM Compiled :=
+  private def block (statements : List AST.Statement) (readOnly : List String) : CompileM Compiled :=
     withScope do
       let outer := (← get).locals
-      match b with
-      | .block _ ⟨_, ss⟩ =>
-        let body ← stmts ss.toList readOnly
-        let writes := body.writes.filter fun (slot, _) => match slot with
-          | .global _ => true
-          | .local name => (findBinding name outer).isSome
-        return ⟨.scope body.command, writes⟩
-  termination_by sizeOf b
-  decreasing_by
-    cases ss
-    simp_all
-    omega
+      let body ← stmts statements readOnly
+      let writes := body.writes.filter fun (slot, _) => match slot with
+        | .global _ => true
+        | .local name => (findBinding name outer).isSome
+      return ⟨.scope body.command, writes⟩
+  termination_by 2 * sizeOf statements + 1
 end
 
-private def contract (specification : Option (BooleDDM.Spec SourceRange)) (outputs : List VarDecl) :
+private def contract (specification : List AST.SpecClause) (inputs : List VarDecl) :
     CompileM (Contract Expression) := do
-  let some (.spec_mk _ elements) := specification | return {}
   let mut modifies := []
-  for element in elements.val do
-    if let .modifies_spec range names := element then
-      for name in names.val do
-        if (findBinding name.val (← get).globals).isNone then
-          reject range s!"Unknown modified global '{name.val}'"
-        unless modifies.contains name.val do
-          modifies := modifies ++ [name.val]
+  for element in specification do
+    if let .modifies names range := element then
+      for name in names do
+        if (findBinding name (← get).globals).isNone then
+          reject range s!"Unknown modified global '{name}'"
+        unless modifies.contains name do
+          modifies := modifies ++ [name]
   modify fun scope => { scope with modifies }
   let mut result : Contract Expression := { modifies }
-  for element in elements.val do
+  for element in specification do
     match element with
-    | .requires_spec range label free e =>
-      let condition ← boolean range e { requiresOutputs := some (outputs.map VarDecl.name) }
+    | .requires e label free range =>
+      let condition ← withScope do
+        modify fun scope => { scope with locals := inputs }
+        boolean e modifies
       result := { result with requires := result.requires ++
-        [⟨sourceLabel range label.val, free.val.isSome, condition⟩] }
-    | .ensures_spec range label free e =>
-      let condition ← boolean range e
+        [⟨sourceLabel range label, free, condition⟩] }
+    | .ensures e label free range =>
+      let condition ← boolean e
       result := { result with ensures := result.ensures ++
-        [⟨sourceLabel range label.val, free.val.isSome, condition⟩] }
-    | .modifies_spec .. => pure ()
+        [⟨sourceLabel range label, free, condition⟩] }
+    | .modifies .. => pure ()
   return result
 
 abbrev Procedure := ProcedureData Expression Transformer
 abbrev CompiledProgram := ProgramData Expression Transformer
 
-private def procedure (range : SourceRange) (name : String)
-    (types : Option (BooleDDM.TypeArgs SourceRange)) (inputs : BooleDDM.Bindings SourceRange)
-    (outputs : Option (BooleDDM.MonoDeclList SourceRange))
-    (specification : Option (BooleDDM.Spec SourceRange))
-    (body : Option (BooleDDM.Block SourceRange)) : CompileM Procedure :=
+private def procedure (source : AST.Procedure) : CompileM Procedure :=
   withScope do
-    if types.isSome then reject range "Polymorphic procedures are unsupported by Hoare verification"
-    let entry ← get
-    let ins ← inputBindings inputs
-    let outs ← match outputs with | none => pure [] | some ds => outputBindings ds
-    let specs ← contract specification outs
-    let some body := body | reject range "Hoare verification requires a procedure body"
-    set { entry with
-      locals := entry.locals ++ ins ++ outs
-      modifies := specs.modifies
-      labels := [name] }
-    let compiled ← block body (ins.map VarDecl.name)
-    return ⟨name, ins, outs, specs, .block name compiled.command⟩
+    let range := source.source.range
+    if source.decreases.isSome then reject range "Procedure decreases is unsupported by Hoare verification"
+    if source.opaqueBody then reject range "Opaque procedures are unsupported by Hoare verification"
+    unless source.source.attributes.isEmpty do
+      reject range "Procedure metadata is unsupported by Hoare verification"
+    unless source.typeParams.isEmpty do
+      reject range "Polymorphic procedures are unsupported by Hoare verification"
+    for binding in source.inputs ++ source.outputs do
+      addLocal range binding
+    let specs ← contract source.specs source.inputs
+    let some body := source.body | reject range "Hoare verification requires a procedure body"
+    modify fun scope => { scope with labels := [source.name] }
+    let compiled ← block body (source.inputs.map VarDecl.name)
+    return ⟨source.name, source.inputs, source.outputs, specs, .block source.name compiled.command⟩
 
-private def declaration (compiled : List Procedure) :
-    BooleDDM.Command SourceRange → CompileM (List Procedure)
-  | .command_var range (.bind_mk _ name _ ty) => do
+private def declaration (compiled : List Procedure) : AST.Command → CompileM (List Procedure)
+  | .global binding range => do
     unless compiled.isEmpty do reject range "Declare globals before procedures"
-    let binding : VarDecl := ⟨name.val, ← sourceSort ty⟩
+    checkSort range binding.sort
     fresh range binding
     modify fun scope => { scope with globals := scope.globals ++ [binding] }
     return compiled
-  | .boole_procedure range name types inputs outputs decreases specs body => do
-    if decreases.val.isSome then reject range "Procedure decreases is unsupported by Hoare verification"
-    if compiled.any (·.name == name.val) then reject range "Duplicate procedure name"
-    return compiled ++ [← procedure range name.val types.val inputs outputs.val specs.val body.val]
-  | .command_procedure range annotations name types inputs specs opaqueMark body => do
-    if opaqueMark.val.isSome then reject range "Opaque procedures are unsupported by Hoare verification"
-    if annotations.val.isSome then
-      reject range "Procedure metadata is unsupported by Hoare verification"
-    if compiled.any (·.name == name.val) then reject range "Duplicate procedure name"
-    return compiled ++ [← procedure range name.val types.val inputs none specs.val body.val]
-  | command => reject default s!"Unsupported Hoare declaration: {repr command}"
+  | .procedure source => do
+    if compiled.any (·.name == source.name) then reject source.source.range "Duplicate procedure name"
+    return compiled ++ [← procedure source]
+  | .constant _ _ _ _ source | .recursiveFunctions _ source | .typeDeclaration _ _ source
+  | .typeAlias _ _ _ _ source | .datatypes _ source | .distinct _ _ source =>
+    reject source.range "Unsupported top-level command in Hoare verification"
+  | .function fn => reject fn.source.range "Function declarations are unsupported by Hoare verification"
+  | .axiom fact | .lemma fact =>
+    reject fact.source.range "Axioms and lemmas are unsupported by Hoare verification"
+  | .block _ range => reject range "Top-level blocks are unsupported by Hoare verification"
 
-private def declarations (commands : List (BooleDDM.Command SourceRange))
-    (compiled : List Procedure) : CompileM (List Procedure) :=
-  match commands with
-  | [] => pure compiled
-  | command :: rest => do
-    declarations rest (← declaration compiled command)
-
-/-- Construct procedure transformers from Boole syntax and its own name context. -/
-def compile (source : Boole.Program) (names : GlobalContext) :
-    Except CompileError CompiledProgram :=
+/-- Construct procedure transformers directly from the Boole AST. -/
+def compileAST (program : AST.Program) : Except CompileError CompiledProgram :=
   let action : CompileM CompiledProgram := do
-    let .prog _ commands := source
-    let procedures ← declarations commands.val.toList []
+    let procedures ← program.commands.foldlM declaration []
     return ⟨(← get).globals, procedures⟩
-  action.run' { names, supportsType := scalar }
+  action.run' {}
 
 end
 

@@ -89,11 +89,15 @@ theorem maximum_correct : VerifiedSource (boole% maximum) "max2" := by
   boole_vcgen <;> grind
 ```
 
-`boole%`, defined in [Reflect.lean](Reflect.lean), quotes the parsed Boole AST
-and its name context into Lean. [Compile.lean](Compile.lean) walks that AST,
-resolves names, and builds the procedure's transformer. It builds a branch
-from the guard and the two assignment transformers in the example above.
-By the time `vcgen` runs, it has a transformer over Boole states to work with.
+`boole%` quotes the current parser's program and name context into Lean.
+The source entry point converts it into the same
+[Boole AST](../AST/BooleAST.lean) that SOS uses. `compileAST` validates the tree
+and builds the procedure's transformer. It uses [Typing.lean](../Typing.lean)
+for primitive operator sorts, local freshness, write permissions, and the
+global scope under `old`.
+`VerifiedAST` lets a caller verify a procedure directly from that syntax.
+In the example above, the compiler builds a branch from the guard and the two
+assignment transformers before `vcgen` runs.
 
 [Rules.lean](Rules.lean) defines what each transformer does and registers the
 rules `vcgen` applies. A sequence works backward through its commands.
