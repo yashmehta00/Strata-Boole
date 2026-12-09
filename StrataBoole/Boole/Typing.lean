@@ -6,7 +6,7 @@ module
 
 public import StrataBoole.Boole.AST.BooleAST
 
-/-! Declarative typing of Boole's executable fragment over the target AST. -/
+/-! Declarative typing for the executable Boole fragment. Uninterpreted declarations can accompany it. -/
 
 public section
 namespace Strata.Boole.Typing
@@ -154,29 +154,35 @@ structure ProcedureWellFormed (program : Program) (procedure : Procedure) : Prop
   body : ∃ statements, procedure.body = some statements ∧
     BlockTyped program (procedure.inputs ++ procedure.outputs) statements (some procedure) [procedure.name]
 
-/-- Function and constant definitions see the commands that precede them. -/
+/-- Executable definitions must type-check. Other declarations can be present
+without an interpretation in the executable fragment. -/
 def CommandTyped (program : Program) (earlier : List Command) : Command → Prop
-  | .global .. => True
-  | .procedure procedure => ProcedureWellFormed program procedure
+  | .procedure procedure =>
+    match procedure.body with
+    | some _ => ProcedureWellFormed program procedure
+    | none => True
   | .function function =>
-    ∃ parameters sort body, function.typeParams = [] ∧ function.result = .builtin sort ∧
-      List.Forall₂ (fun param binding => param.name = binding.name ∧ param.type = .builtin binding.sort)
-        function.parameters parameters ∧
-      function.body = some (.expression body) ∧ (parameters.map VarDecl.name).Nodup ∧
-      ExprTyped parameters [] body sort earlier ∧
-      (∀ clause ∈ function.specs, match clause with
-        | .requires condition .. => ExprTyped parameters [] condition .bool earlier
-        | _ => False)
+    match function.typeParams, function.body with
+    | [], some (.expression body) =>
+      ∃ parameters sort, function.result = .builtin sort ∧
+        List.Forall₂ (fun param binding => param.name = binding.name ∧ param.type = .builtin binding.sort)
+          function.parameters parameters ∧
+        (parameters.map VarDecl.name).Nodup ∧ ExprTyped parameters [] body sort earlier ∧
+        (∀ clause ∈ function.specs, match clause with
+          | .requires condition .. => ExprTyped parameters [] condition .bool earlier
+          | _ => False)
+    | _, _ => True
   | .constant _ (.builtin sort) (some value) _ _ => ExprTyped [] [] value sort earlier
-  | .constant .. | .recursiveFunctions .. | .typeDeclaration .. | .typeAlias .. | .datatypes ..
-  | .axiom .. | .lemma .. | .distinct .. | .block .. => False
+  | .constant _ _ (some _) _ _ | .block .. => False
+  | _ => True
 
 structure ProgramWellFormed (program : Program) : Prop where
   globalNames : (program.globals.map VarDecl.name).Nodup
-  functionNames : (program.commands.filterMap fun
-    | .function function => some function.name
-    | .constant name .. => some name
-    | _ => none).Nodup
+  functionNames : (program.commands.flatMap fun
+    | .function function => [function.name]
+    | .recursiveFunctions functions _ => functions.map Function.name
+    | .constant name .. => [name]
+    | _ => []).Nodup
   procedureNames : (program.commands.filterMap fun
     | .procedure procedure => some procedure.name
     | _ => none).Nodup

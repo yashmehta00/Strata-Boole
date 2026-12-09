@@ -8,9 +8,11 @@ public import StrataBoole.Boole.AST.BooleAST
 public import StrataBoole.Boole.State
 import all StrataBoole.Boole.Values
 
-/-! Shared mathematical expression meanings. They are read-only state functions,
-not a command interpreter or a Core bridge. Mathlib real operations may be
-noncomputable. Error results describe undefined evaluation, not SOS fault steps. -/
+/-! Mathematical expression meanings shared by the Boole semantics.
+
+Evaluation reads the current state and returns a value or a runtime error.
+It is noncomputable in general because it includes operations on Mathlib reals.
+-/
 
 public section
 namespace Strata.Boole.Semantics
@@ -18,19 +20,29 @@ open Strata.Boole.AST
 
 noncomputable section
 
-
-/-- Expressions are read-only computations with explicit errors on invalid states. -/
+/-- A read-only computation that produces a value or a runtime error. -/
 abbrev Expression := State → Except RuntimeError Value
 
 namespace Expression
 
 def read (reference : Variable) : Expression := fun state =>
-  let value := state.lookup reference
-  match value with
+  match state.lookup reference with
   | some value => .ok value
   | none => .error (.undefinedVariable reference)
 
-/-- Read a value at a requested type, with a checked transport of its carrier. -/
+/-- A literal's value is independent of the current state. -/
+def constant (value : Value) : Expression := fun _ => .ok value
+
+/-- Give entry snapshots priority in global lookup while evaluating `old`.
+Locals and globals without snapshots keep their current values. -/
+def old (expression : Expression) : Expression := fun state =>
+  expression { state with globals := state.snapshots ++ state.globals }
+
+/-- Successful evaluation at this state. -/
+def Defined (expression : Expression) (state : State) : Prop :=
+  ∃ value, expression state = .ok value
+
+/-- Check the sort before extracting a payload at the requested Lean carrier. -/
 def atType (value : Value) (sort : ValueType) : Except RuntimeError (sort.Carrier) :=
   if h : value.sort = sort then .ok (h ▸ value.data) else .error .wrongType
 
@@ -47,8 +59,7 @@ def unaryValue (op : UnaryOp) (value : Value) : Except RuntimeError Value :=
 @[cbv_opaque] def unary (op : UnaryOp) (expression : Expression) : Expression :=
   fun state => (expression state).bind (unaryValue op)
 
-/-- Explicit-result mathematical division. Every input returns a result;
-zero has no quotient. This is noncomputable for arbitrary Mathlib reals. -/
+/-- Real division has a quotient only when the denominator is nonzero. -/
 def safeDivideReal (numerator denominator : _root_.Real) : Option _root_.Real :=
   if denominator = 0 then none else some (numerator / denominator)
 
@@ -66,6 +77,7 @@ def binaryValue (op : BinaryOp) (left right : Value) : Except RuntimeError Value
   | .gt, .int a, .int b => pure (.bool (decide (a > b)))
   | .ge, .int a, .int b => pure (.bool (decide (a ≥ b)))
   | .eq, .int a, .int b | .ne, .int a, .int b => pure (equalityValue op (a == b))
+
   | .add, .nat a, .nat b => pure (.nat (a + b))
   | .sub, .nat a, .nat b => pure (.nat (a - b))
   | .mul, .nat a, .nat b => pure (.nat (a * b))
@@ -77,6 +89,7 @@ def binaryValue (op : BinaryOp) (left right : Value) : Except RuntimeError Value
   | .gt, .nat a, .nat b => pure (.bool (decide (a > b)))
   | .ge, .nat a, .nat b => pure (.bool (decide (a ≥ b)))
   | .eq, .nat a, .nat b | .ne, .nat a, .nat b => pure (equalityValue op (a == b))
+
   | .add, .real a, .real b => pure (.real (a + b))
   | .sub, .real a, .real b => pure (.real (a - b))
   | .mul, .real a, .real b => pure (.real (a * b))
@@ -89,7 +102,9 @@ def binaryValue (op : BinaryOp) (left right : Value) : Except RuntimeError Value
   | .gt, .real a, .real b => pure (.bool (decide (a > b)))
   | .ge, .real a, .real b => pure (.bool (decide (a ≥ b)))
   | .eq, .real a, .real b | .ne, .real a, .real b => pure (equalityValue op (decide (a = b)))
+
   | _, .bitvec width a, b =>
+    -- Recover the right operand at the left operand's width.
     let b ← atType b (.bitvec width)
     match op with
     | .add => pure (.bitvec width (a + b))
@@ -101,27 +116,15 @@ def binaryValue (op : BinaryOp) (left right : Value) : Except RuntimeError Value
     | .ge => pure (.bool (decide (a.toNat ≥ b.toNat)))
     | .eq | .ne => pure (equalityValue op (decide (a = b)))
     | _ => throw .wrongType
+
   | .eq, .bool a, .bool b | .ne, .bool a, .bool b => pure (equalityValue op (a == b))
-  | .eq, .string a, .string b | .ne, .string a, .string b => pure (equalityValue op (a == b))
   | .and, .bool a, .bool b => pure (.bool (a && b))
   | .or, .bool a, .bool b => pure (.bool (a || b))
   | .implies, .bool a, .bool b => pure (.bool (!a || b))
   | .iff, .bool a, .bool b => pure (.bool (a == b))
+
+  | .eq, .string a, .string b | .ne, .string a, .string b => pure (equalityValue op (a == b))
   | _, _, _ => throw .wrongType
-
-def conditional (guard yes no : Expression) : Expression := fun state => do
-  match ← guard state with
-  | .bool true => yes state
-  | .bool false => no state
-  | _ => throw .wrongType
-
-/-- Only modified globals are read from entry snapshots; locals and other
-globals keep their current meaning, including inside a nested `old`. -/
-def old (expression : Expression) : Expression := fun state =>
-  expression { state with globals := state.snapshots ++ state.globals }
-
-/-- Lift a native value into its read-only denotation. -/
-def constant (value : Value) : Expression := fun _ => .ok value
 
 /-- Require the source annotation's type before applying a primitive. -/
 def typedUnary (sort : ValueType) (op : UnaryOp) (operand : Expression) : Expression :=
@@ -129,23 +132,30 @@ def typedUnary (sort : ValueType) (op : UnaryOp) (operand : Expression) : Expres
     let value ← operand state
     if value.sort = sort then unaryValue op value else .error .wrongType
 
+/-- Evaluate left then right in the same state before applying the primitive.
+Boolean operators use this same operand order and evaluate both operands
+when the left operand succeeds. -/
 @[expose] def evalBinary (left right : Expression)
     (applyOp : Value → Value → Except RuntimeError Value) : Expression := fun state => do
   let a ← left state
   let b ← right state
   applyOp a b
 
+/-- Apply a binary primitive to the two evaluated values. -/
 @[cbv_opaque, expose] def binary (op : BinaryOp) (left right : Expression) : Expression :=
   evalBinary left right (binaryValue op)
-
-/-- Mathematical domain of a read-only expression. -/
-def Defined (expression : Expression) (state : State) : Prop :=
-  ∃ value, expression state = .ok value
 
 /-- Both operands must have the type specified by the source expression. -/
 def typedBinary (sort : ValueType) (op : BinaryOp) (left right : Expression) : Expression :=
   evalBinary left right fun a b =>
     if a.sort = sort ∧ b.sort = sort then binaryValue op a b else .error .wrongType
+
+/-- Evaluate the guard and then the selected arm. -/
+def conditional (guard yes no : Expression) : Expression := fun state => do
+  match ← guard state with
+  | .bool true => yes state
+  | .bool false => no state
+  | _ => throw .wrongType
 
 /-- Check the selected conditional result without evaluating the other arm. -/
 def typedConditional (sort : ValueType) (guard yes no : Expression) : Expression :=
@@ -153,19 +163,26 @@ def typedConditional (sort : ValueType) (guard yes no : Expression) : Expression
     let value ← conditional guard yes no state
     if value.sort = sort then .ok value else .error .wrongType
 
-
 end Expression
 
-/-- A first-order pure function consumes values and returns a value or evaluation error. -/
+/-- Look up a pure function or constant by name. A definition consumes evaluated arguments. -/
 abbrev FunctionEnv := String → Option (List Value → Except RuntimeError Value)
 
-/-- Interpret an expression, collecting arguments on the left spine of an application. -/
-@[expose] def expressionMeaningWith (functions : FunctionEnv) : Expr → List Expression → Expression
+/-- Give a source expression its read-only meaning. Start with an empty list
+of arguments. An application such as `(f a) b` collects the meanings of
+`a` and `b` in source order before reaching the symbol `f`. -/
+@[expose] def expressionMeaningWith (functions : FunctionEnv)
+    (expression : Expr) (arguments : List Expression) : Expression :=
+  match expression, arguments with
+  | .apply callee argument _, arguments =>
+    -- Walk toward the head of the application, deferring evaluation of arguments.
+    let argumentMeaning := expressionMeaningWith functions argument []
+    expressionMeaningWith functions callee (argumentMeaning :: arguments)
   | .symbol name _, arguments => fun state => do
     let some function := functions name | throw .unsupportedExpression
-    function (← arguments.mapM (fun argument => argument state))
-  | .apply function argument _, arguments =>
-    expressionMeaningWith functions function (expressionMeaningWith functions argument [] :: arguments)
+    -- All actual arguments see the caller's state.
+    let values ← arguments.mapM (fun argument => argument state)
+    function values
   | .literal value _, [] => Expression.constant value.toValue
   | .variable reference _, [] => Expression.read reference
   | .unary op sort operand _, [] =>
@@ -177,44 +194,53 @@ abbrev FunctionEnv := String → Option (List Value → Except RuntimeError Valu
     Expression.typedConditional sort (expressionMeaningWith functions guard [])
       (expressionMeaningWith functions yes []) (expressionMeaningWith functions no [])
   | .old _ operand _, [] => Expression.old (expressionMeaningWith functions operand [])
+  -- A non-symbol head cannot consume pending arguments in this first-order evaluator.
   | _, _ => fun _ => .error .wrongType
-termination_by structural expression _ => expression
+termination_by structural expression
 
 /-- Meaning of an expression in a fragment without user-defined functions. -/
 @[expose] def expressionMeaning (expression : Expr) : Expression :=
   expressionMeaningWith (fun _ => none) expression []
 
+/-- Extend the lookup with a definition whose body sees the previous environment. -/
 private def defineFunction (previous : FunctionEnv) (name : String)
     (parameters : List AST.Parameter) (result : AST.TypeExpr)
     (specs : List AST.SpecClause) (body : Expr) : FunctionEnv :=
-  fun candidate => if candidate != name then previous candidate else some fun arguments => do
-    unless arguments.length == parameters.length do throw .wrongType
-    for (parameter, value) in parameters.zip arguments do
-      let .builtin sort := parameter.type | throw .unsupportedExpression
-      unless value.sort == sort do throw .wrongType
-    let state : State := { locals := (parameters.map AST.Parameter.name).zip arguments }
-    for clause in specs do
-      if let .requires condition _ false _ := clause then
-        match ← expressionMeaningWith previous condition [] state with
-        | .bool true => pure ()
-        | .bool false => throw (.functionPrecondition name)
-        | _ => throw .wrongType
-    let value ← expressionMeaningWith previous body [] state
-    let .builtin sort := result | throw .unsupportedExpression
-    if value.sort == sort then return value else throw .wrongType
+  fun candidate =>
+    if candidate != name then previous candidate
+    else some fun arguments => do
+      unless arguments.length == parameters.length do throw .wrongType
+      let bindings := parameters.zip arguments
+      for (parameter, value) in bindings do
+        let .builtin sort := parameter.type | throw .unsupportedExpression
+        unless value.sort == sort do throw .wrongType
+      -- The callee's state contains just its parameter bindings.
+      let state : State := { locals := bindings.map fun (parameter, value) => (parameter.name, value) }
+      -- Check non-free preconditions before evaluating the body.
+      for clause in specs do
+        if let .requires condition _ false _ := clause then
+          match ← expressionMeaningWith previous condition [] state with
+          | .bool true => pure ()
+          | .bool false => throw (.functionPrecondition name)
+          | _ => throw .wrongType
+      let value ← expressionMeaningWith previous body [] state
+      let .builtin sort := result | throw .unsupportedExpression
+      if value.sort == sort then return value else throw .wrongType
 
-/-- Interpret concrete monomorphic definitions in declaration order. Each body
-sees the definitions preceding it. -/
+/-- Register a monomorphic expression body or a defined constant.
+Constants are functions with zero arguments. -/
+def FunctionEnv.addCommand (functions : FunctionEnv) : AST.Command → FunctionEnv
+  | .function function =>
+    match function.typeParams, function.body with
+    | [], some (.expression body) =>
+      defineFunction functions function.name function.parameters function.result function.specs body
+    | _, _ => functions
+  | .constant name type (some body) _ _ => defineFunction functions name [] type [] body
+  | _ => functions
+
+/-- Process commands in order so each definition sees the earlier ones. -/
 def FunctionEnv.ofProgram (program : AST.Program) : FunctionEnv :=
-  program.commands.foldl (init := fun _ => none) fun functions command =>
-    match command with
-    | .function function =>
-      match function.typeParams, function.body with
-      | [], some (.expression body) =>
-        defineFunction functions function.name function.parameters function.result function.specs body
-      | _, _ => functions
-    | .constant name type (some body) _ _ => defineFunction functions name [] type [] body
-    | _ => functions
+  program.commands.foldl FunctionEnv.addCommand (fun _ => none)
 
 end
 

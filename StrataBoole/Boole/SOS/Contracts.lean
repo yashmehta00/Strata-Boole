@@ -4,9 +4,13 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 -/
 module
 
-public import StrataBoole.Boole.SOS.Semantics
+public import StrataBoole.Boole.SOS.Execution
 
-/-! Partial correctness of Boole procedure bodies under their source contracts. -/
+/-! Partial correctness of Boole procedure bodies under their source contracts.
+
+Here the contract supplies the starting assumptions and the obligations on
+return. The executions in between use the ordinary body steps.
+-/
 
 public section
 namespace Strata.Boole.SOS
@@ -46,7 +50,7 @@ def MeetsContract (globals : List VarDecl) (procedure : Procedure)
       let entry := initial.captureEntrySnapshots modified
       RequiresHold procedure entry context.functions →
         Safe (entryConfig body entry (some procedure.name)) context ∧
-        ∀ trace final, Steps (entryConfig body entry (some procedure.name)) trace ⟨.terminal, final⟩ context →
+        ∀ trace final, Steps (entryConfig body entry (some procedure.name)) trace ⟨.statements [] none, final⟩ context →
           AssumptionsHold trace context.functions →
           EnsuresHold procedure final context.functions ∧
           ∀ name, name ∉ modified → final.globals.lookup name = entry.globals.lookup name

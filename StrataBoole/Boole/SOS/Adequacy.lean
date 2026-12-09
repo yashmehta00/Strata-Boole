@@ -4,14 +4,14 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 -/
 module
 
-public import StrataBoole.Boole.SOS.Semantics
+public import StrataBoole.Boole.SOS.Execution
 public import StrataBoole.Boole.Typing
 public import StrataBoole.Boole.AST.ASTAdapter
 public import StrataBoole.Verify
 public import Strata.Languages.Core.StatementSemantics
 public import Strata.DL.Imperative.BigStep.Sem
 import Strata.DL.Imperative.Logic.TraceInterpProps
-import all StrataBoole.Boole.SOS.Semantics
+import all StrataBoole.Boole.SOS.Execution
 import all StrataBoole.Verify
 
 /-! Execution-correspondence goals and consequences of prefix correspondence.
@@ -117,8 +117,8 @@ def StepCorrespondence (runtime : CoreRuntime) (table : String → Option Core.P
     ∃ targetEvents targetNext, Core.CoreStepStarE table target targetEvents targetNext ∧
       TracesRelated runtime events targetEvents ∧ related next targetNext
 
-/-- All finite runs, including unfinished prefixes, preserve observations and
-current states. This statement does not prescribe a particular proof relation. -/
+/-- For each finite Boole prefix there should be a Core prefix with related
+observations and endpoint state. The Core prefix can contain any number of steps. -/
 def PrefixCorrespondence (runtime : CoreRuntime) (table : String → Option Core.Procedure)
     (sourceStart : Configuration) (targetStart : Core.CoreConfig) : Prop :=
   ∀ events final, Steps sourceStart events final →
@@ -198,10 +198,10 @@ theorem PrefixCorrespondence.assertionFailure
     {runtime : CoreRuntime} {table : String → Option Core.Procedure}
     {body : List Statement} {state : State} {label : Option String} {targetStart : Core.CoreConfig}
     (correspondence : PrefixCorrespondence runtime table (entryConfig body state label) targetStart)
-    {events : Trace} {condition : Condition}
-    (run : Steps (entryConfig body state label) events
-      ⟨.assertion_failure condition.expression condition.label, condition.state⟩) :
-    ∃ targetPrior targetCondition targetFinal,
+    {events : Trace} {final : State}
+    (run : Steps (entryConfig body state label) events ⟨.failure none, final⟩) :
+    ∃ (prior : Trace) (condition : Condition), ∃ targetPrior targetCondition targetFinal,
+      condition.state = final ∧ events = prior ++ [.assert condition] ∧
       Core.CoreStepStarE table targetStart (targetPrior ++ [.assert targetCondition]) targetFinal ∧
       ConditionsRelated runtime condition targetCondition ∧
       Core.Expression.eval targetCondition.factory targetCondition.store targetCondition.expr =
@@ -209,11 +209,13 @@ theorem PrefixCorrespondence.assertionFailure
       (AssumptionsHold events →
         ¬ Imperative.Trace.AssertionsValid Core.Expression Imperative.BigStep.evalInterp
           (targetPrior ++ [.assert targetCondition])) := by
-  obtain ⟨prior, rfl, evaluatedFalse⟩ := run.entryAssertionFailureTrace
+  obtain ⟨prior, condition, captured, rfl, evaluatedFalse⟩ :=
+    run.assertionFailureTrace (by intro impossible; cases impossible)
   obtain ⟨targetEvents, targetFinal, execution, traces, _⟩ := correspondence _ _ run
   obtain ⟨targetPrior, targetCondition, rfl, matching, feasible⟩ := relatedAssertionEnd traces
   have targetFalse := matching.evalBool evaluatedFalse
-  refine ⟨targetPrior, targetCondition, targetFinal, execution, matching, targetFalse, ?_⟩
+  refine ⟨prior, condition, targetPrior, targetCondition, targetFinal, captured, rfl,
+    execution, matching, targetFalse, ?_⟩
   intro assumptions
   have priorFeasible : AssumptionsHold prior := by
     suffices ∀ earlier : Trace,
@@ -231,7 +233,7 @@ theorem PrefixCorrespondence.assertionFailure
 
 def CompletionCorrespondence (runtime : CoreRuntime) (table : String → Option Core.Procedure)
     (sourceStart : Configuration) (targetStart : Core.CoreConfig) : Prop :=
-  ∀ events final, Steps sourceStart events ⟨.terminal, final⟩ →
+  ∀ events final, Steps sourceStart events ⟨.statements [] none, final⟩ →
     ∃ targetEvents targetFinal,
       Core.CoreStepStarE table targetStart targetEvents (.terminal targetFinal) ∧
       TracesRelated runtime events targetEvents ∧ EnvsRelated runtime final targetFinal
@@ -272,6 +274,7 @@ def AdequacyStatement : Prop :=
         (entryConfig body state (some procedure.name)) (coreStart coreBody environment) ∧
       CompletionCorrespondence runtime lowering.checked.findProcByString?
         (entryConfig body state (some procedure.name)) (coreStart coreBody environment) ∧
-      Progress (entryConfig body state (some procedure.name))
+      ∀ events config, Steps (entryConfig body state (some procedure.name)) events config →
+        Progress config
 
 end Strata.Boole.SOS

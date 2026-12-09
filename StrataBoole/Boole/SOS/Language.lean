@@ -13,15 +13,26 @@ namespace Strata.Boole.SOS
 open Strata.Boole.Semantics
 open Strata.Boole.AST
 
-/-- Declarations needed while a program executes. -/
+/-- The lookups built at startup. Statements read procedure declarations and
+function meanings from this context. Live values are kept in the state. -/
 structure ExecutionContext where
   procedure : String → Option Procedure := fun _ => none
   functions : FunctionEnv := fun _ => none
 
+/-- Register one declaration, keeping the first procedure of each name. -/
+noncomputable def ExecutionContext.addCommand (context : ExecutionContext) :
+    AST.Command → ExecutionContext
+  | .procedure procedure =>
+    { context with procedure := fun name =>
+        (context.procedure name).orElse fun _ =>
+          if procedure.name == name then some procedure else none }
+  | command => { context with functions := context.functions.addCommand command }
+
 noncomputable def ExecutionContext.ofProgram (program : Program) : ExecutionContext :=
   { procedure := program.findProcedure?, functions := FunctionEnv.ofProgram program }
 
-/-- Operational expression evaluation is the graph of the shared mathematical meaning. -/
+/-- The successful results of the shared expression evaluator. Statement
+rules use the result of the whole expression as a premise. -/
 @[expose] def EvalExpr (state : State) (expression : Expr) (value : Value)
     (functions : FunctionEnv := fun _ => none) : Prop :=
   expressionMeaningWith functions expression [] state = .ok value

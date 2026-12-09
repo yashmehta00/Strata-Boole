@@ -1,242 +1,174 @@
 # Boole small-step operational semantics
 
-## Things to add
+Boole’s operational semantics describes the source behavior that contracts specify and lowering to Strata Core should preserve. A step records what remains to execute, how the state changes, and what a check observed.
 
-- Motivations 
-- What this will allow us to prove (adequacy)
-- Boole AST (currently an adapter, eventually we will own) - explain this is for greatly enhanced readability and ultimately ownership. We just change the format of the Boole.Expr and Boole.Statement 
-- Expression evaluation shared by SOS and denotational as we eval expressions atomically so it's the same across semantics. Also be used by Hoare. Mention that Strata does this too, reusing the denoteExpr for operational semantics.
-- Same with our notion of Value and State 
-- For Value and State and maybe also ExprEval give a .tex-like formulation of what's going on. Clean textbook type thing to show clearly what the semantics are. 
-- Then move to the actual Step relation of one configuration to the next (with the event trace). Follow Cornell and other notes' style. Clearly explain what the Step configuration includes. Potentially introduce this earlier on before moving to the primitives of Expression eval and Values / store themselves, and then going into teh actual function (explaining each step type) afterward
-- Write the limitations: Currently we do not handle memory (this would change our store configuratino to include both a variablenames -> loc (in memory) and loc -> value), but this will be important for handling languages with pointer manipulation and such.
-  - Immediate things to add soon: procedure well-formedness and remaining control flow including constrained choice and for-loops
-  -
+## Configurations and Steps
 
-This directory defines source execution and unproved statements relating it to
-checked Core. The development is incomplete: missing rules have not been given a
-meaning merely by deleting syntax-coverage predicates. There is no second grammar
-or family of coverage flags alongside the real Boole AST.
+A `Configuration` is a pair $\langle c,\sigma\rangle$. The `Control` $c$ describes the remaining computation, and the `State` $\sigma$ holds the values it runs with. The basic judgment is
 
-## Files and values
+$$
+\Gamma \vdash \langle c,\sigma\rangle \overset{t}{\longrightarrow} \langle c',\sigma'\rangle.
+$$
 
-- `../Values.lean`: shared native `ValueType`, `ValueType.Carrier`, `Value`,
-  `VarDecl`, and named variable references.
-- `../State.lean`: one shared store and runtime state.
-- `../Expressions.lean`: mathematical operations and the expression denotation.
-- `../Typing.lean`: declarative typing for expressions, blocks, and procedures.
-- `Language.lean`: the execution context and operational evaluation relation.
-- `TypeSafety.lean`: typing for configurations and the progress and preservation statements.
-- `Semantics.lean`: statement configurations, transitions, and observations.
-- `Contracts.lean`: partial correctness of procedure bodies under their source contracts.
-- `../AST/BooleAST.lean`: the expression, statement, and program syntax.
-- `Adequacy.lean`: the actual frontend pipeline and future correspondence goals.
+This is `Step`. It relates the pair before a step to the pair after it, with the emitted events $t$ on the arrow. An assignment emits the empty list. An assertion or assumption that evaluates to a Boolean emits a snapshot of the check. [Execution.lean](Execution.lean)
 
-Built-in meanings are fixed. Integers and Booleans use Lean's types, and reals
-use Mathlib's `Real`. The source semantics takes no Core model or factory.
-Opaque types or unspecified functions may eventually need a source interpretation;
-that should be designed for those features rather than inherited from Core.
+The parameter $\Gamma$ is Boole's `ExecutionContext`. Its `procedure` field looks up a procedure declaration by name. Its `functions` field looks up a pure function or defined constant by name and gives its meaning as a function from argument values to a value or an error. Calls use the first lookup to find a body. Expressions use the second to evaluate a symbol or application. Loading builds the context and `Step` holds it fixed. [Language.lean](Language.lean)
 
-A `Value` contains a type code and a payload in its carrier. A `VarDecl` contains
-only a name and declared type. Hoare and SOS share these definitions but retain
-separate execution and proof rules. Sharing carriers does not establish Hoare
-soundness or lowering correctness.
+The usual form of $c$ is $\mathrm{statements}(P,K)$, with a list of pending statements $P$ and an optional stack of frames $K$. A block frame remembers which locals were in scope and what to do after the block. A `returnTo` frame saves the caller's locals, snapshots, output destinations, and remaining work. A pending `exit` keeps the stack so it can find its target. Normal completion is `statements [] none`. A `failure` stops the run. An explicit runtime error is carried by the failure, and a false assertion is recorded in the trace. [Control](Execution.lean)
 
-## States and scope
+`Steps` joins zero or more steps into a finite run. The zero-step run keeps the pair unchanged and emits the empty trace. Consecutive steps concatenate their event lists in execution order. A finite prefix may leave work pending. A loop can keep stepping indefinitely, and `havoc` can lead to several different successor configurations. The step judgments use the same configuration-and-rule notation as the IMP lecture notes. [Steps](Execution.lean) · [Cornell CS 4110, Lecture 5](https://www.cs.cornell.edu/courses/cs4110/2024sp/lectures/lecture05.pdf)
 
-`Store` is an ordered association list of name/value pairs. A single shared
-`State` contains current `locals`, current `globals`, and immutable entry
-`snapshots` used by `old`. Hoare and SOS share `State.captureEntrySnapshots`,
-which records the current values of the globals in a procedure's `modifies`
-clause. Ordinary local and global updates preserve entry history.
+## The Boole AST
 
-`State.lookup` and `State.update` take named references: `.local name` or
-`.global name`. `State.declare` appends a local. The source frontend
-resolves variables against lexical scope before execution.
-`VarDecl.ofEntry` and `State.bindings` forget local payloads. `State.WF` compares
-that projection with independent local declarations and requires distinct names.
-It imposes no restriction on which native value domains may occur. A complete
-global-state typing specification is still future work.
+`Control` holds statements from Boole's target AST. An assignment has a named destination and an expression. Variable references identify local or global slots, and operator nodes contain Boole expressions. [BooleAST.lean](../AST/BooleAST.lean)
 
-Scope boundaries live in `Control.scope`. Each scope records the names present
-on entry. Exiting it removes new locals while retaining current
-values of outer bindings. For example, entering with `x = 4`, assigning `x = 5`,
-and declaring `temporary = true` leaves `x = 5`. Shadowing is currently rejected
-by declaration freshness premises; supporting it needs an explicit binding design.
+The generated parser tree currently represents some names by index and uses separate encodings for operations that share a meaning. The adapter resolves those names and normalizes the nodes before execution, while preserving declarations, contracts, and source information. It reports conversion failures explicitly. A future Boole-owned parser can produce the target AST directly, preserving the interface used by the SOS and Hoare. [AST guide](../AST/README.md) · [ASTAdapter.lean](../AST/ASTAdapter.lean)
 
-## Expression judgments
+## State and expression evaluation
 
-`ExprTyped locals globals expression type` is the shared expression typing judgment.
-`BlockTyped` threads the names introduced by declarations through a block.
-`ProcedureWellFormed` combines the body, contract, and signature rules.
+A `Value` pairs a Boole type code with a value of the corresponding Lean carrier. For example, `Value.int 5` contains the Boole type code `.int` and the Lean `Int` value 5. Reals use Mathlib’s `Real`. A `VarDecl` records a slot’s name and type, while a `Store` holds its current value. [Values.lean](../Values.lean)
 
-`Expressions.lean` defines `Expression := State → Except RuntimeError Value`.
-`expressionMeaning` walks an `Expr` and applies the shared expression operations.
-Expressions contain named references by the time they reach this evaluator.
-A future tagless command interpreter can reuse the same expression meanings.
+Boole's `State` has three stores, written $\sigma = (G,L,O)$. The first two are `globals` and `locals`. The third, `snapshots`, records the entry values of the globals in the active procedure's `modifies` clauses. An ordinary read or write uses the slot's local or global store. Within `old(e)`, a snapshotted global is read from $O$ first. Other variables retain their ordinary lookup behavior. [State.lean](../State.lean) · [Expression meanings](../Expressions.lean)
 
-The operational interface is the graph of this shared meaning:
+For a fixed $\Gamma$, `expressionMeaningWith` gives each expression a read-only meaning. Write $E_\Gamma(e,\sigma)$ for its result.
 
-```lean
-def EvalExpr (state : State) (expression : Expr) (value : Value)
-    (functions : FunctionEnv := fun _ => none) : Prop :=
-  expressionMeaningWith functions expression [] state = .ok value
-```
+$$
+\begin{aligned}
+E_\Gamma(e,\sigma) &= \mathrm{ok}(v)
+  && \text{when } e \text{ evaluates to } v, \\
+E_\Gamma(e,\sigma) &= \mathrm{error}(r)
+  && \text{when evaluation reports } r.
+\end{aligned}
+$$
 
-Evaluation is atomic relative to statement steps and leaves the state intact.
-Statement rules propagate evaluation errors as SOS fault steps. Mathematical
-operations may be noncomputable, particularly for reals.
+`EvalExpr` and `EvalExprError` are these two judgments. A statement uses the result for its entire expression in one step. For example, an assignment of `x + 1` evaluates the addition and writes the result in the same step. Real and natural division by zero produce a runtime error. [Language.lean](Language.lean) · [Expressions.lean](../Expressions.lean)
 
-Hoare's compiler validates source syntax and builds the shared expression
-functions. It uses `Typing.lean` for primitive operator sorts, fresh names,
-write permissions, and the global scope under `old`. Procedure entry uses
-the shared mathematical state.
+This read-only boundary lets Hoare use the same states, values, and primitive expression meanings. A future command denotation over the target AST can use them too. The existing `Interpretation/` development uses an earlier interface. Strata Core takes the same approach to expressions. Its statement semantics uses `Expression.eval`, which delegates to `Lambda.LExpr.denoteEval`. [Hoare compiler](../Hoare/Compile.lean) · [Pinned Core expression semantics](https://github.com/strata-org/Strata/blob/f64935eb433c9c099a9aee1091777b9b3fac755f/Strata/Languages/Core/Expressions.lean#L84)
 
-## Steps and observations
+## Statement rules
 
-`Step before events after` relates two configurations and the events emitted in
-one transition. A `Configuration` pairs the current `State` with `Control`.
-Control represents a statement, a list of statements, an outcome, or pending
-work in a sequence or scope. An inner step passes its updated state back to the
-enclosing sequence or scope.
+Write $s :: P$ for the next statement $s$ followed by the remaining statements $P$. Each rule's premises appear above the line and the step they allow appears below it. The rules omit $\Gamma$ on the arrows because the context stays fixed, and elide source locations and check labels.
 
-`Step` works directly on Boole statements. An absent `else` is an empty branch
-and `*` is a guard without an expression. Each statement rule groups its
-possible outcomes after the conditions they share.
+### Assignment and havoc
 
-Assignment evaluates the right-hand side and writes its value to an existing
-store slot. Initialization evaluates its expression and appends the resulting
-binding. An uninitialized declaration ranges over the declared type's carrier.
-The typing rules govern freshness, assignment sorts, and call destinations.
-`havoc` writes any value of its target's current type.
-A deterministic guard evaluates a Boolean expression. For `*`, either Boolean is
-allowed. A true loop guard schedules a scoped body and then the original loop;
-a false guard completes the loop. Loops use no fuel and need no divergence value.
-Invariants and decreases annotations are not executed by these rules.
+The assignment rule requires an existing destination. It evaluates the expression in the original state, writes the resulting value, and advances the pending list. Write $\sigma[x\mapsto v]$ for `State.update` at the named slot $x$.
 
-A labeled exit skips the rest of each sequence it leaves. Each scope it crosses
-drops its locals, and the matching named block consumes the exit so execution
-can resume after that block. The procedure body has an implicit block named for
-the procedure.
+$$
+\frac{
+  \mathrm{lookup}_{\sigma}(x)=\mathrm{some}(v_0)
+  \qquad E_\Gamma(e,\sigma)=\mathrm{ok}(v)
+}{
+  \langle\mathrm{statements}((x := e)::P,K),\sigma\rangle
+  \overset{[]}{\longrightarrow}
+  \langle\mathrm{statements}(P,K),\sigma[x\mapsto v]\rangle
+}
+$$
 
-Assertions and assumptions first evaluate their Boolean expression. Successful
-evaluation emits a `Condition` containing the expression, current state snapshot,
-and optional label. A true assertion completes normally. A false assertion
-records the expression and label in `Control.assertion_failure`. The configuration
-keeps the state at failure. The step that fails drops enclosing sequences and
-scopes along with their pending work. Both Boolean values of an assumption allow raw
-execution to continue. A false assumption rules out subsequent checks on that
-path when interpreting the trace. Expression errors lead to `Control.error`
-with an empty event list. `Condition.Holds` means the captured expression
-mathematically evaluates to true. Trace validity is ordered:
+The error case has the same slot premise. If the evaluator returns an error, control becomes `failure` with that error and the state stays unchanged. An initialized declaration uses the same evaluate-then-write order to add a local. An uninitialized declaration admits any value of its declared type. [Assignment and declaration rules](Execution.lean)
 
-```text
-valid(assert P :: rest) = P holds AND valid(rest)
-valid(assume P :: rest) = P holds IMPLIES valid(rest)
-```
+`havoc` changes the source of the value. The old slot fixes its type, and each value of that type gives a successor.
 
-Thus a later false assumption cannot erase an earlier assertion failure.
-`Steps` includes zero steps and every finite prefix, accumulating emitted events.
-`AssertionSafe` checks those observations. `RuntimeSafe` excludes error outcomes
-on executions whose recorded assumptions hold; `Safe` requires both properties.
-`Progress` permits normal completion, assertion failure, runtime errors, or
-another step. `TypeSafety.lean` states progress and preservation for typed
-configurations as propositions for future proofs.
+$$
+\frac{\mathrm{lookup}_{\sigma}(x)=\mathrm{some}(v_0)
+      \qquad \mathrm{sort}(v)=\mathrm{sort}(v_0)}
+{
+  \langle\mathrm{statements}(\mathrm{havoc}(x)::P,K),\sigma\rangle
+  \overset{[]}{\longrightarrow}
+  \langle\mathrm{statements}(P,K),\sigma[x\mapsto v]\rangle
+}
+$$
 
-## Partial division and runtime errors
+### Branches, loops, and block frames
 
-Evaluated real/natural division by zero returns `.error .divisionByZero`, never a
-quotient. Mathlib reals remain the value carrier; their internally total division
-is used only after a nonzero check. `Expression.Defined` describes successful
-expression evaluation. `Expression.safeDivideReal` exposes a total Lean-level
-`Option Real` API: `none` at zero and `some quotient` otherwise. It is not a new
-Boole grammar production; an object-language result-returning API can be layered
-on it when that language interface is added.
+A branch evaluates its guard and makes the chosen arm the pending list. An absent guard, written `*` in the source language, admits either arm. A loop uses the same guard judgment. If it is false, execution proceeds to the following statement. If it is true, the body gets a block frame with the **same loop** waiting after it, so the guard is tested afresh in the next state.
 
-`EvalExprError` is the error graph of `expressionMeaning`. Expression errors in an
-initializer, assignment, guard, assertion, or assumption produce an explicit
-`Control.error`; sequences and scopes propagate the error without executing
-pending statements. A failed assignment leaves the state unchanged. An error
-inside an assertion or assumption is not recorded as a false Boolean condition.
-Earlier false assumptions exclude later raw error traces through `RuntimeSafe`.
+Let $w$ be a loop with guard $g$ and body $B$. Let $F$ be the new unlabeled block frame. It saves the current local names and suspends $w :: P$ above the outer stack $K$.
 
-Hoare uses this same partial evaluator: a reachable error makes the verification
-condition false. A real-division reduction exposes the obligation `b ≠ 0`.
-Conditional expressions evaluate only the selected arm, so a fallback branch
-can accept zero inputs without evaluating division. Regression proofs cover
-unguarded errors, error propagation, and a verified guarded division procedure.
+$$
+\frac{\mathrm{EvalGuard}_{\Gamma}(\sigma,g,\mathrm{ok}(\mathrm{true}))}
+{
+  \langle\mathrm{statements}(w::P,K),\sigma\rangle
+  \overset{[]}{\longrightarrow}
+  \langle\mathrm{statements}(B,F),\sigma\rangle
+}
+$$
 
-## Procedure interfaces and Core correspondence
+A guard error stops execution before entering the body. Loop invariants and decreases clauses remain in the AST for verification. [Branch and loop rules](Execution.lean)
 
-A native `Procedure` carries its input and output declarations, optional body,
-and specifications. The adequacy statement relates a procedure selected from
-the converted Boole program to the checked Core procedure. The procedure's
-Boole body is already a list of native statements when execution starts.
+At block exit, `leaveFrame` drops the locals introduced inside the block and keeps the current values of slots that existed on entry. A pending labeled exit performs that cleanup as it crosses each frame. At the matching label it resumes the statements after that block. At a `returnTo` frame, an unmatched exit fails because its target is outside the callee. [Block and frame rules](Execution.lean)
 
-`CheckedLowering` records successful parsing, lowering, and the actual checker
-pipeline. `CoreRuntime` and the partial type/value embeddings occur only in the
-bridge. An embedding must succeed to relate values: two failures do not count as
-agreement, and an unmapped bound value cannot become an absent Core binding.
-State and event relations preserve values, snapshots, labels, and observations.
+### Assertions, assumptions, and traces
 
-`ExpressionAgreement` relates a defined source expression and its actual lowering.
-The source-definedness premise is necessary for partial operations: a Core value
-at zero is not an implementation of the source's error. Transferring absence of
-runtime errors from Core verification will require corresponding definedness
-checks in lowering. Those checks and their proof remain pending.
-`StepCorrespondence` allows one source step to match any finite number of Core
-steps. `PrefixCorrespondence` handles all finite source executions, including
-unfinished ones; `CompletionCorrespondence` also requires Core completion.
-`PrefixCorrespondence.assertionFailure` derives a matching Core prefix ending
-with the false assertion event. If the source assumptions hold, the matching
-Core trace violates assertion validity. The Core prefix can end in any
-configuration.
-`AdequacyStatement` packages these obligations and source progress after the real
-frontend pipeline. It is an unproved future target. Missing rules, typing results,
-and native/Core embeddings must be supplied before it can establish full coverage.
-The failure consequence assumes prefix correspondence for the entry configuration.
+A check event contains a `Condition` with the current state, expression, and optional label. In the rules below, $q$ is that snapshot. A true assertion emits an event and continues. A false assertion emits the same kind of event and stops, as shown here.
 
-## Procedure calls and function applications
+$$
+\frac{E_\Gamma(e,\sigma)=\mathrm{ok}(\mathrm{false})}
+{
+  \langle\mathrm{statements}(\mathrm{assert}(e)::P,K),\sigma\rangle
+  \xrightarrow{[\mathrm{assert}(q)]}
+  \langle\mathrm{failure}(\mathrm{none}),\sigma\rangle
+}
+$$
 
-`ExecutionContext.ofProgram` provides procedure lookup and interpretations of
-concrete, monomorphic pure functions and defined constants. Function
-applications evaluate the arguments in the current state, bind the resulting
-values in a fresh local store, and evaluate the function expression there.
-A function body sees earlier definitions. Application is first-order and
-requires all arguments.
+An assumption emits an event and continues for either Boolean result. If evaluating an assertion or assumption produces an error, the step stops before emitting the check event. [Assertion and assumption rules](Execution.lean)
 
-A procedure call relies on source well-formedness for matching parameter
-and argument counts and a concrete, monomorphic body. Arguments are
-evaluated in the caller's state. Outputs start with the current values of
-their destinations. The callee gets its own locals and entry snapshots.
+Suppose `x` starts at 4 and the pending code is `x := x + 1; assert x == 6; x := 0;`. The first step sets `x` to 5 and emits nothing. The second emits the assertion with `x = 5` in its snapshot and stops. The last assignment is never reached. `Steps.assertionFailureTrace` proves that an execution reaching an assertion failure ends its trace with that false check and its state. [Assertion failure theorem](Execution.lean)
 
-The call rule schedules the preconditions, body, and postconditions within
-a scope. The existing scope and sequencing rules run those statements and
-propagate a failure with the callee state. Assignments update the current
-global store directly. On normal completion the scope keeps that store,
-restores the caller's locals and entry snapshots, and copies the explicit
-outputs to their destinations.
+Trace validity interprets assumptions in order. An assumption gates the checks **after** it. With an additional `assume x == 6` immediately before the assertion in the example, the raw execution still reaches the failure, but the trace makes it infeasible.
 
-## Remaining dependencies and pending rules
+$$
+\begin{aligned}
+\mathrm{valid}([]) &= \mathrm{True}, \\
+\mathrm{valid}(\mathrm{assert}(q)::t) &=
+  \mathrm{holds}(q)\land\mathrm{valid}(t), \\
+\mathrm{valid}(\mathrm{assume}(q)::t) &=
+  \mathrm{holds}(q)\Rightarrow\mathrm{valid}(t).
+\end{aligned}
+$$
 
-Source rules use the target Boole AST. The current parser still produces a
-generated AST from a grammar that imports Core syntax. The conversion runs
-at the frontend boundary, before any source configuration is constructed.
+`AssertionSafe` checks validity on every finite prefix. `RuntimeSafe` rules out error outcomes on prefixes whose assumptions all hold. `Safe` combines the two. These properties describe what happens along a run, including runs that never finish. [Trace safety](Execution.lean)
 
-`Adequacy.lean` intentionally mentions Core and imports the actual lowerer/checker.
-It is the correspondence boundary and is not imported by source execution rules.
-Core's statement SOS uses `Expression.eval`, a mathematical function implemented
-via `LExpr.denoteEval`. This differs from Strata's executable fuel-based
-`LExpr.eval`; neither is called by Boole's source `EvalExpr` relation.
+## Initialization and procedure calls
 
-Opaque and polymorphic calls, recursive and unspecified function
-evaluation, constrained choice, for-loops, quantifiers, and
-further literal, operator, and type cases are pending. The shared typing rules
-require write permissions. The progress and preservation proofs remain open.
-There is no source model yet for opaque types or unspecified functions. Core
-embedding for Mathlib reals is also pending. `MeetsContract` interprets procedure
-specifications over SOS executions. It assumes `requires` at typed entries,
-captures entry values of modified globals for `old`, and requires safety and
-non-free `ensures` on feasible normal returns. Globals outside `modifies` retain
-their entry values on normal return. Hoare soundness against this judgment remains
-separate proof work.
+During loading, a `ProgramConfiguration` carries the `ExecutionContext` alongside the control and state. `initialConfig` starts with the program's commands in `loading` control and empty stores and lookups. The entry name and a supplied state are parameters of `ProgramStep`. The supplied state provides values for globals and for the selected procedure's input and output slots, which the loading and entry rules check against their declarations. [Initialization.lean](Initialization.lean)
+
+$$
+\begin{aligned}
+&\langle\mathrm{loading}(\mathrm{commands}),\sigma_0,\Gamma_0\rangle \\
+&\quad\overset{\mathrm{load}}{\Longrightarrow}
+   \langle\mathrm{loading}([]),\sigma_G,\Gamma_P\rangle \\
+&\quad\overset{\mathrm{enter}}{\longrightarrow}
+   \langle\mathrm{execution}(c_p),\sigma_p,\Gamma_P\rangle.
+\end{aligned}
+$$
+
+Each loading step installs a global or registers a declaration. Function and constant definitions capture the function meanings visible at their declaration. Axioms and datatypes can be present without supplying runtime meanings. After the command list is exhausted, the selected procedure's entry step sets up its locals and snapshots and puts its checked body in `Control.statements` with an empty stack. Thus $\langle c_p,\sigma_p\rangle$ is the first statement configuration. From then on, `ProgramStep.run` delegates to `Step` using $\Gamma_P$. [ProgramStep](Initialization.lean)
+
+The finished lookups make a later-declared procedure available to a call. `ProgramSteps.loadedLookups` proves that startup produces the same procedure and function lookups as `ExecutionContext.ofProgram`. [Loaded lookups theorem](Initialization.lean)
+
+Both entry and nested calls run the checks and body in the order set by `checkedBody`.
+
+| How execution enters a procedure | Before the named body block | After the body block |
+| --- | --- | --- |
+| Selected verification entry | Assume all `requires` | Assert non-free `ensures` |
+| Nested call | Assert non-free `requires` | Assert non-free `ensures` |
+
+A call reads its arguments and output destinations in the caller's state. It starts the callee with fresh locals, the current globals, and a fresh snapshot for `old`. The named body block catches an exit to the procedure's label and continues with the postconditions. After those checks, the `returnTo` frame restores the caller's locals and snapshot, copies the explicit outputs to their destinations, and resumes with the live globals. For example, if the caller entered with `g = 10` and calls after writing 11 to `g`, a callee that modifies `g` sees 11 in `old(g)`. The caller sees 10 in `old(g)` after return. [Checked body, call, and return rules](Execution.lean)
+
+## Typing and contracts
+
+The declarative judgments in `Typing.lean` give the static premises for reasoning about the executable fragment. They describe the type of an expression, the slots and labels in scope, and which writes a procedure may perform. A future typechecker should establish these judgments for accepted programs. `TypeSafety.lean` states the proof obligations that connect them to execution. Progress asks whether a typed configuration can step or has finished. Preservation asks whether stepping maintains agreement between the program's types, the stores, and the stack. [Typing.lean](../Typing.lean) · [TypeSafety.lean](TypeSafety.lean)
+
+`MeetsContract` starts a procedure body from typed states satisfying its preconditions. It requires safety on all runs. Every feasible normal return must establish the checked postconditions and preserve globals outside `modifies`. This is the execution property a sound Hoare derivation can establish. [Contracts.lean](Contracts.lean)
+
+## Adequacy with lowered Core
+
+The adequacy goal compares **each Boole run with a matching run of the lowered, checked Core procedure**. The executions can use different numbers of steps. Their observations and relevant states must agree. For example, a global slot in Boole becomes an extra parameter in Core, with modified globals passed as `inout`. [Adequacy.lean](Adequacy.lean) · [Lowering](../../Verify.lean)
+
+`PrefixCorrespondence` compares finite prefixes. `CompletionCorrespondence` also requires Core to finish normally when Boole does. Given prefix correspondence, the assertion-failure theorem finds the corresponding false assertion in a Core prefix, even though Core's raw assertion step can continue. The full result is still open. Its state relation needs to cover globals and snapshots, and calls need to account for Boole exposing intermediate callee steps while Core's transparent call rule runs the body to completion. Partial operations also require an account of definedness across lowering. [Adequacy goals](Adequacy.lean) · [Pinned Core statement semantics](https://github.com/strata-org/Strata/blob/f64935eb433c9c099a9aee1091777b9b3fac755f/Strata/Languages/Core/StatementSemantics.lean#L164)
+
+## Current scope
+
+- **Execution.** Constrained choice, source for-loops, and coverage statements still need rules. Recursive and unspecified functions can be declared. Their evaluation remains open.
+- **Memory.** Variables currently name slots directly. Pointer operations and aliasing would require an environment from names to locations and a store from locations to values, so several references can address the same mutable cell.
+- **Proofs.** The declarative rules and proof statements are in place for the current fragment. Typechecker soundness, runtime progress and preservation, Hoare soundness against the SOS, and lowering adequacy remain to be proved.

@@ -13,7 +13,9 @@ import all StrataBoole.Boole.State
 import all StrataBoole.Boole.Expressions
 import all StrataBoole.Boole.AST.ASTAdapter
 import all StrataBoole.Boole.AST.BooleAST
-import all StrataBoole.Boole.SOS.Semantics
+import all StrataBoole.Boole.SOS.Initialization
+import all StrataBoole.Boole.SOS.Contracts
+import all StrataBoole.Boole.SOS.Execution
 import all StrataBoole.Boole.SOS.Language
 import all StrataBoole.Boole.Typing
 meta import all StrataBoole.Boole.Values
@@ -155,12 +157,13 @@ private theorem divisionError : EvalExprError zeroState badDivision .divisionByZ
   rfl
 
 private theorem badAssignStep :
-    Step ⟨.statement badAssign, zeroState⟩ [] ⟨.error .divisionByZero, zeroState⟩ :=
+    Step ⟨.statements [badAssign] none, zeroState⟩ [] ⟨.failure (some .divisionByZero), zeroState⟩ :=
   Step.assign ⟨rfl, .inr ⟨_, divisionError, rfl⟩⟩
 
-example : Step ⟨.seq (.statement badAssign) [], zeroState⟩ [] ⟨.error .divisionByZero, zeroState⟩ :=
-  .seqStep badAssignStep
-example : ¬ RuntimeSafe ⟨.statement badAssign, zeroState⟩ := by
+example : Step ⟨.statements [badAssign, .declare ⟨"unused", .int⟩] none, zeroState⟩ []
+    ⟨.failure (some .divisionByZero), zeroState⟩ :=
+  .assign ⟨rfl, .inr ⟨_, divisionError, rfl⟩⟩
+example : ¬ RuntimeSafe ⟨.statements [badAssign] none, zeroState⟩ := by
   intro safe
   exact safe [] .divisionByZero zeroState (.tail .refl badAssignStep) trivial
 
@@ -169,8 +172,8 @@ example : EvalExpr zeroState
     (.conditional .int (.literal (.bool true)) (number 7) badDivision) (.int 7) := rfl
 
 private def passed : Condition := ⟨entry, .literal (.bool true), none⟩
-example : Step ⟨.statement (.assert passed.expression passed.label), entry⟩
-    [.assert passed] ⟨.terminal, entry⟩ :=
+example : Step ⟨.statements [.assert passed.expression passed.label] none, entry⟩
+    [.assert passed] ⟨.statements [] none, entry⟩ :=
   Step.assert (.inl ⟨rfl, .inl ⟨rfl, rfl⟩⟩)
 
 private def failed : Condition := ⟨after, .literal (.bool false), some "check"⟩
@@ -193,46 +196,44 @@ example :
     nondetIf, laterAssignment, number, sourceNumber]
 
 -- A nondeterministic guard admits both branches, including an absent else.
-example : Step ⟨.statement nondetIf, after⟩ [] ⟨.scoped after [laterAssignment], after⟩ :=
+example : Step ⟨.statements [nondetIf] none, after⟩ [] ⟨.statements [laterAssignment] (some (.block none after.names [] none)), after⟩ :=
   .branch (.inl ⟨trivial, rfl⟩)
 
-example : Step ⟨.statement nondetIf, after⟩ [] ⟨.scoped after [], after⟩ :=
+example : Step ⟨.statements [nondetIf] none, after⟩ [] ⟨.statements [] (some (.block none after.names [] none)), after⟩ :=
   .branch (.inr (.inl ⟨trivial, rfl⟩))
 
 -- Scope exit drops the temporary local and preserves the assignment to the outer one.
-example : Steps ⟨.scope entry.names (.statement laterAssignment), after⟩ []
-    ⟨.terminal, { locals := [("x", .int 99)] }⟩ := by
-  have assigned : Step ⟨.statement laterAssignment, after⟩ []
-      ⟨.terminal, after.update (.local "x") (.int 99)⟩ := by
-    refine Step.assign ⟨rfl, .inl ⟨.int 99, ?_, rfl⟩⟩
-    rfl
-  exact .tail (.tail .refl (.scopeStep assigned)) .scopeDone
+example : Steps ⟨.statements [laterAssignment] (some (.block none entry.names [] none)), after⟩ []
+    ⟨.statements [] none, { locals := [("x", .int 99)] }⟩ := by
+  have assigned : Step ⟨.statements [laterAssignment] (some (.block none entry.names [] none)), after⟩ []
+      ⟨.statements [] (some (.block none entry.names [] none)), after.update (.local "x") (.int 99)⟩ :=
+    .assign ⟨rfl, .inl ⟨.int 99, rfl, rfl⟩⟩
+  exact .tail (.tail .refl assigned) (.leaveFrame rfl)
 
-private theorem failStep : Step ⟨.statement failStmt, after⟩ [.assert failed] ⟨.assertion_failure failed.expression failed.label, after⟩ := by
-  refine Step.assert (.inl ⟨rfl, .inr ⟨?_, rfl⟩⟩)
-  rfl
+private theorem failStep (pending : List Statement) (stack : Option Control) :
+    Step ⟨.statements (failStmt :: pending) stack, after⟩ [.assert failed] ⟨.failure none, after⟩ :=
+  .assert (.inl ⟨rfl, .inr ⟨rfl, rfl⟩⟩)
 
-example : ¬ Step ⟨.assertion_failure failed.expression failed.label, after⟩ events next := by
+example : ¬ Step ⟨.failure none, after⟩ events next := by
   intro step
   cases step
+  case leaveFrame =>
+    rename_i impossible
+    exact impossible
 
 example : Step
-    ⟨.scope entry.names (.seq (.scope after.names (.statement failStmt)) [laterAssignment]), after⟩
-    [.assert failed] ⟨.assertion_failure failed.expression failed.label, after⟩ :=
-  .scopeStep (.seqStep (.scopeStep failStep))
+    ⟨.statements [failStmt] (some (.block none after.names [] (some (.block none entry.names [laterAssignment] none)))), after⟩
+    [.assert failed] ⟨.failure none, after⟩ :=
+  failStep _ _
 
 private def failureLoop : Statement :=
   .loop (some (.literal (.bool true))) [failStmt, laterAssignment]
 
-private theorem enterFailureLoop : Step ⟨.statement failureLoop, after⟩ []
-    ⟨.seq (.scope after.names (.statements [failStmt, laterAssignment])) [failureLoop], after⟩ := by
-  refine Step.loop (.inl ⟨?_, rfl⟩)
-  rfl
-
-example : Steps ⟨.statement failureLoop, after⟩ [.assert failed] ⟨.assertion_failure failed.expression failed.label, after⟩ := by
-  have start := Steps.tail .refl enterFailureLoop
-  have statement := start.tail (.seqStep (.scopeStep .cons))
-  exact statement.tail (.seqStep (.scopeStep (.seqStep failStep)))
+example : Steps ⟨.statements [failureLoop] none, after⟩ [.assert failed] ⟨.failure none, after⟩ := by
+  have enter : Step ⟨.statements [failureLoop] none, after⟩ []
+      ⟨.statements [failStmt, laterAssignment] (some (.block none after.names [failureLoop] none)), after⟩ :=
+    .loop (.inl ⟨rfl, rfl⟩)
+  exact .tail (.tail .refl enter) (failStep _ _)
 
 example : failed.state.lookup (.local "temporary") = some (.bool true) := rfl
 example : failed.label = some "check" := rfl
@@ -251,8 +252,8 @@ example : ¬ AssumptionsHold [.assume failed, .assert failed] := by
 private def badCheck : AST.Expr :=
   .binary .eq .real badDivision (.variable (.local "b"))
 
-example : Step ⟨.statement (.assert badCheck none), zeroState⟩
-    [] ⟨.error .divisionByZero, zeroState⟩ := by
+example : Step ⟨.statements [.assert badCheck none] none, zeroState⟩
+    [] ⟨.failure (some .divisionByZero), zeroState⟩ := by
   refine Step.assert (.inr ⟨.divisionByZero, ?_, rfl, rfl⟩)
   have err := divisionError
   unfold EvalExprError at err ⊢
@@ -395,6 +396,21 @@ private def callee : AST.Procedure :=
     body := some callBody
     specs := [.modifies ["g"] default, .ensures callPost (some "entry snapshot") false default] }
 
+-- Contract clauses keep their order within entry and return checks.
+example :
+    let p := { callee with specs := [
+      .ensures callPost (some "post") false default,
+      .requires passed.expression (some "free pre") true default,
+      .ensures passed.expression (some "free post") true default,
+      .requires passed.expression (some "checked pre") false default] }
+    checkedBody p callBody false =
+      [.assert passed.expression (some "checked pre"), .block callBody "write",
+       .assert callPost (some "post")] ∧
+    checkedBody p callBody true =
+      [.assume passed.expression (some "free pre"), .assume passed.expression (some "checked pre"),
+       .block callBody "write", .assert callPost (some "post")] :=
+  ⟨rfl, rfl⟩
+
 private noncomputable def calls : ExecutionContext :=
   .ofProgram { commands := [.function addFunction, .procedure callee] }
 
@@ -402,8 +418,8 @@ example : EvalExpr callCaller addCall (.int 5) calls.functions := rfl
 
 private def writeCall : Statement := .call "write" [addCall] [.local "result"]
 
-private def finishWrite : Option String → State → Except RuntimeError (Option String × State) :=
-  returnFromCall "write" callCaller [("out", .local "result")]
+private def writeFrame (caller : State) (destination : Variable) (rest : List Statement := []) : Control :=
+  .returnTo "write" caller.locals caller.snapshots [("out", destination)] rest none
 
 private def writeEntry : State :=
   { globals := [("g", .int 11)], locals := [("in", .int 5), ("out", .int 3)],
@@ -412,126 +428,206 @@ private def writeEntry : State :=
 private def writePost : Statement := .assert callPost (some "entry snapshot")
 
 private theorem enterWrite :
-    Step ⟨.statement writeCall, callCaller⟩ []
-      ⟨.scopeWith finishWrite (.statements [.block callBody "write", writePost]), writeEntry⟩ calls :=
+    Step ⟨.statements [writeCall] none, callCaller⟩ []
+      ⟨.statements [.block callBody "write", writePost] (some (writeFrame callCaller (.local "result"))),
+        writeEntry⟩ calls :=
   .call rfl
 
 private def writeGlobal : State := writeEntry.update (.global "g") (.int 5)
 private def writeFinal : State := writeGlobal.update (.local "out") (.int 5)
 
-private theorem writeStep :
-    Step ⟨.statement (.assign (.global "g") (.variable (.local "in"))), writeEntry⟩ []
-      ⟨.terminal, writeGlobal⟩ calls :=
+private theorem writeStep (rest : List Statement) (stack : Option Control) :
+    Step ⟨.statements (.assign (.global "g") (.variable (.local "in")) :: rest) stack, writeEntry⟩ []
+      ⟨.statements rest stack, writeGlobal⟩ calls :=
   .assign ⟨rfl, .inl ⟨.int 5, rfl, rfl⟩⟩
 
-private theorem outputStep :
-    Step ⟨.statement (.assign (.local "out") (.variable (.local "in"))), writeGlobal⟩ []
-      ⟨.terminal, writeFinal⟩ calls :=
+private theorem outputStep (stack : Option Control) :
+    Step ⟨.statements [.assign (.local "out") (.variable (.local "in"))] stack, writeGlobal⟩ []
+      ⟨.statements [] stack, writeFinal⟩ calls :=
   .assign ⟨rfl, .inl ⟨.int 5, rfl, rfl⟩⟩
 
 private def writeAfter : State := (callCaller.update (.global "g") (.int 5)).update (.local "result") (.int 5)
 
--- A global destination receives an explicit output after the callee's globals are carried forward.
-example : returnFromCall "write" { callCaller with globals := callCaller.globals ++ [("h", .int 0)] }
-    [("out", .global "h")] none { writeFinal with globals := writeFinal.globals ++ [("h", .int 0)] } =
-    .ok (none, { callCaller with globals := [("g", .int 5), ("h", .int 5)] }) := rfl
+-- A call can return an output to a global while keeping the callee's global writes.
+example :
+    let caller := { callCaller with globals := callCaller.globals ++ [("h", .int 0)] }
+    let frame := writeFrame caller (.global "h") [laterAssignment]
+    Step ⟨.statements [.call "write" [addCall] [.global "h"], laterAssignment] none, caller⟩ []
+        ⟨.statements [.block callBody "write", writePost] (some frame),
+          { writeEntry with globals := caller.globals, locals := [("in", .int 5), ("out", .int 0)] }⟩ calls ∧
+      Step ⟨.statements [] (some frame), { writeFinal with globals := writeFinal.globals ++ [("h", .int 0)] }⟩ []
+        ⟨.statements [laterAssignment] none, { callCaller with globals := [("g", .int 5), ("h", .int 5)] }⟩ calls :=
+  ⟨.call rfl, .leaveFrame rfl⟩
 
-private theorem postStep :
-    Step ⟨.statement writePost, writeFinal⟩
-      [.assert ⟨writeFinal, callPost, some "entry snapshot"⟩] ⟨.terminal, writeFinal⟩ calls :=
+private theorem postStep (stack : Option Control) :
+    Step ⟨.statements [writePost] stack, writeFinal⟩
+      [.assert ⟨writeFinal, callPost, some "entry snapshot"⟩] ⟨.statements [] stack, writeFinal⟩ calls :=
   .assert (.inl ⟨rfl, .inl ⟨rfl, rfl⟩⟩)
 
 -- The whole call runs its body and checks its postcondition in the callee state.
-example : Steps ⟨.statement writeCall, callCaller⟩
-    [.assert ⟨writeFinal, callPost, some "entry snapshot"⟩] ⟨.terminal, writeAfter⟩ calls := by
+example : Steps ⟨.statements [writeCall] none, callCaller⟩
+    [.assert ⟨writeFinal, callPost, some "entry snapshot"⟩] ⟨.statements [] none, writeAfter⟩ calls := by
   have run := Steps.tail .refl enterWrite
-  have run := run.tail (.scopeStep .cons)
-  have run := run.tail (.scopeStep (.seqStep .block))
-  have run := run.tail (.scopeStep (.seqStep (.scopeStep .cons)))
-  have run := run.tail (.scopeStep (.seqStep (.scopeStep (.seqStep writeStep))))
-  have run := run.tail (.scopeStep (.seqStep (.scopeStep .seqDone)))
-  have run := run.tail (.scopeStep (.seqStep (.scopeStep .cons)))
-  have run := run.tail (.scopeStep (.seqStep (.scopeStep (.seqStep outputStep))))
-  have run := run.tail (.scopeStep (.seqStep (.scopeStep .seqDone)))
-  have run := run.tail (.scopeStep (.seqStep (.scopeStep .nil)))
-  have run := run.tail (.scopeStep (.seqStep .scopeDone))
-  have run := run.tail (.scopeStep .seqDone)
-  have run := run.tail (.scopeStep .cons)
-  have run := run.tail (.scopeStep (.seqStep postStep))
-  have run := run.tail (.scopeStep .seqDone)
-  have run := run.tail (.scopeStep .nil)
-  exact run.tail .scopeDone
+  have run := run.tail .block
+  have run := run.tail (writeStep _ _)
+  have run := run.tail (outputStep _)
+  have run := run.tail (.leaveFrame rfl)
+  have run := run.tail (postStep _)
+  exact run.tail (.leaveFrame rfl)
 
 example : EvalExpr writeAfter (.old .int (.variable (.global "g"))) (.int 10) calls.functions := rfl
 
--- A failure propagates through the callee scope and the caller's pending sequence.
+-- A failed check drops the call frame and the caller's pending assignment.
 private def calleeFailure : AST.Expr := .literal (.bool false)
 
-private theorem calleeFails : Step
-    ⟨.scopeWith finishWrite (.statement (.assert calleeFailure (some "callee failure"))), writeEntry⟩
-    [.assert ⟨writeEntry, calleeFailure, some "callee failure"⟩]
-    ⟨.assertion_failure calleeFailure (some "callee failure"), writeEntry⟩ calls :=
-  Step.scopeStep (next := .assertion_failure calleeFailure (some "callee failure"))
-    (.assert (.inl ⟨rfl, .inr ⟨rfl, rfl⟩⟩))
-
 example : Step
-    ⟨.seq (.scopeWith finishWrite (.statement (.assert calleeFailure (some "callee failure"))))
-      [laterAssignment], writeEntry⟩
+    ⟨.statements [.assert calleeFailure (some "callee failure")]
+      (some (writeFrame callCaller (.local "result") [laterAssignment])), writeEntry⟩
     [.assert ⟨writeEntry, calleeFailure, some "callee failure"⟩]
-    ⟨.assertion_failure calleeFailure (some "callee failure"), writeEntry⟩ calls :=
-  .seqStep calleeFails
+    ⟨.failure none, writeEntry⟩ calls :=
+  .assert (.inl ⟨rfl, .inr ⟨rfl, rfl⟩⟩)
 
-example : Step ⟨.statement (.call "missing" [] []), callCaller⟩ []
-    ⟨.error (.invalidCall "missing"), callCaller⟩ calls :=
+-- Exiting the procedure body still checks its postcondition before resuming the caller.
+example :
+    let body := [Statement.exit "stop"]
+    let context := ExecutionContext.ofProgram { commands := [.procedure {
+      name := "stop", inputs := [], outputs := [], body := some body,
+      specs := [.ensures calleeFailure none false default] }] }
+    Steps ⟨.statements [.call "stop" [] [], laterAssignment] none, entry⟩
+      [.assert ⟨{}, calleeFailure, none⟩] ⟨.failure none, {}⟩ context := by
+  intro body context
+  have entered : Step ⟨.statements [.call "stop" [] [], laterAssignment] none, entry⟩ []
+      ⟨.statements [.block body "stop", .assert calleeFailure none]
+        (some (.returnTo "stop" entry.locals entry.snapshots [] [laterAssignment] none)), {}⟩ context :=
+    .call rfl
+  have run := Steps.tail .refl entered
+  have run := run.tail .block
+  have run := run.tail .exit
+  have run := run.tail (.leaveFrame rfl)
+  exact run.tail (.assert (.inl ⟨rfl, .inr ⟨rfl, rfl⟩⟩))
+
+-- An unmatched exit in a callee cannot reach a caller block with the same label.
+example : Step
+    ⟨.exit "outer" (some (.returnTo "write" callCaller.locals callCaller.snapshots [("out", .local "result")] []
+      (some (.block (some "outer") callCaller.names [] none)))),
+      writeEntry⟩ [] ⟨.failure (some (.invalidCall "write")), writeEntry⟩ calls :=
+  .leaveFrame rfl
+
+example : Step ⟨.statements [.call "missing" [] []] none, callCaller⟩ []
+    ⟨.failure (some (.invalidCall "missing")), callCaller⟩ calls :=
   .call rfl
 
 -- Argument errors occur in the caller before entering the callee scope.
-example : Step ⟨.statement (.call "write"
+example : Step ⟨.statements [.call "write"
     [.unary .natToInt .nat (.binary .div .nat (.literal (.nat 1)) (.literal (.nat 0)))]
-    [.local "result"]), callCaller⟩ [] ⟨.error .divisionByZero, callCaller⟩ calls :=
+    [.local "result"]] none, callCaller⟩ [] ⟨.failure (some .divisionByZero), callCaller⟩ calls :=
   .call rfl
 
+private def rootRequires : AST.Expr :=
+  .binary .eq .int (.variable (.global "g")) (.symbol "initialAlias")
+
+private def rootProcedure : AST.Procedure :=
+  { name := "root", inputs := [], outputs := [⟨"result", .int⟩], body := some [writeCall]
+    specs := [.requires rootRequires (some "root requires") false default,
+      .modifies ["g"] default,
+      .ensures (.binary .eq .int (.variable (.local "result")) (number 5)) none false default] }
+
+private def startupProgram : AST.Program :=
+  { commands := [.procedure rootProcedure, .global ⟨"g", .int⟩ default,
+      .constant "initial" (.builtin .int) (some (number 11)) false {},
+      .constant "initialAlias" (.builtin .int) (some (.symbol "initial")) false {},
+      .function addFunction, .procedure callee] }
+
+private noncomputable def startupContext := startupProgram.commands.foldl ExecutionContext.addCommand {}
+private def rootState := callCaller.captureEntrySnapshots ["g"]
+
+-- An entry rule cannot skip even the first pending declaration.
+example (final : State) (next : Control) (context : ExecutionContext) :
+    ¬ ProgramStep "root" callCaller (initialConfig startupProgram) [] ⟨.execution next, final, context⟩ := by
+  intro step
+  cases step
+
+-- Startup loads the whole program before the root can call a later declaration.
+example : ∃ next,
+    ProgramSteps "root" callCaller (initialConfig startupProgram)
+      [.assume ⟨rootState, rootRequires, some "root requires"⟩] ⟨.execution next, writeEntry, startupContext⟩ := by
+  have run := ProgramSteps.refl (entryName := "root") (initial := callCaller) (config := initialConfig startupProgram)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.global (value := .int 11) rfl rfl)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.enter rfl (body := [writeCall]) rfl ⟨by decide, rfl⟩ rfl)
+  have run := run.tail (.run (.assume (.inl ⟨true, rfl, rfl, rfl⟩)))
+  have run := run.tail (.run .block)
+  exact ⟨_, run.tail (.run (.call rfl))⟩
+
+private def declarationLibrary : List AST.Command :=
+  [.typeDeclaration "Element" [] {},
+   .datatypes [⟨"Box", [], [⟨"MkBox", []⟩]⟩] {},
+   .axiom { condition := calleeFailure },
+   .recursiveFunctions [{
+     name := "recursive"
+     result := .builtin .int
+     body := some (.expression (.symbol "recursive")) }] {},
+   .procedure { name := "external", inputs := [], outputs := [], body := none }]
+
+-- Unused declarations may accompany the executable fragment.
+example : ProgramWellFormed { commands := declarationLibrary } := by
+  refine ⟨by decide, by decide, by decide, ?_⟩
+  intro before command after shape
+  change declarationLibrary = before ++ command :: after at shape
+  have member : command ∈ declarationLibrary := by rw [shape]; simp
+  simp only [declarationLibrary, List.mem_cons, List.not_mem_nil, or_false] at member
+  rcases member with rfl | rfl | rfl | rfl | rfl <;> trivial
+
+private def excludedEntry : AST.Procedure :=
+  { name := "excluded", inputs := [], outputs := [], body := some [],
+    specs := [.requires calleeFailure none false default] }
+
+private def programWithLibrary : AST.Program :=
+  { commands := declarationLibrary ++ [.procedure excludedEntry] }
+
+-- Loading passes the library and records a false entry assumption in the trace.
+example : ∃ final, ProgramSteps "excluded" {} (initialConfig programWithLibrary)
+    [.assume ⟨{}, calleeFailure, none⟩] final := by
+  have run := ProgramSteps.refl (entryName := "excluded") (initial := {}) (config := initialConfig programWithLibrary)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.declaration trivial)
+  have run := run.tail (.enter (procedure := excludedEntry) rfl (body := []) rfl ⟨by decide, rfl⟩ rfl)
+  exact ⟨_, run.tail (.run (.assume (.inl ⟨false, rfl, rfl, rfl⟩)))⟩
+
 -- Havoc can choose any integer while preserving the other store entries.
-example (value : Int) : Step ⟨.statement (.havoc (.local "x")), withHistory⟩ []
-    ⟨.terminal, { withHistory with locals := [("x", .int value)] }⟩ :=
+example (value : Int) : Step ⟨.statements [.havoc (.local "x")] none, withHistory⟩ []
+    ⟨.statements [] none, { withHistory with locals := [("x", .int value)] }⟩ :=
   .havoc (previous := .int 4) rfl value
 
--- An exit skips both pending lists, drops the block's local, and resumes outside.
+-- An exit skips pending work across both scopes, drops the block's local, and resumes outside.
 example :
-    let start : Configuration := ⟨.seq (.statement (.block
+    let start : Configuration := ⟨.statements [.block
       [.initialize ⟨"temp", .int⟩ (number 8),
        .block [.exit "outer", .assert (.literal (.bool false)) none] "inner",
-       laterAssignment] "outer")) [.assign (.local "x") (number 13)], entry⟩
-    Steps start [] ⟨.terminal, entry.update (.local "x") (.int 13)⟩ := by
+       laterAssignment] "outer",
+      .assign (.local "x") (.binary .add .int (.variable (.local "x")) (number 9))] none, entry⟩
+    Steps start [] ⟨.statements [] none, entry.update (.local "x") (.int 13)⟩ := by
   intro start
-  have init : Step ⟨.statement (.initialize ⟨"temp", .int⟩ (number 8)), entry⟩ []
-      ⟨.terminal, entry.declare "temp" (.int 8)⟩ :=
-    .initialize (.inl ⟨.int 8, rfl, rfl⟩)
-  have assign : Step ⟨.statement (.assign (.local "x") (number 13)), entry⟩ []
-      ⟨.terminal, entry.update (.local "x") (.int 13)⟩ :=
-    .assign ⟨rfl, .inl ⟨.int 13, rfl, rfl⟩⟩
   have run := Steps.refl (config := start) (context := {})
-  have run := run.tail (.seqStep .block)
-  have run := run.tail (.seqStep (.scopeStep .cons))
-  have run := run.tail (.seqStep (.scopeStep (.seqStep init)))
-  have run := run.tail (.seqStep (.scopeStep .seqDone))
-  have run := run.tail (.seqStep (.scopeStep .cons))
-  have run := run.tail (.seqStep (.scopeStep (.seqStep .block)))
-  have run := run.tail (.seqStep (.scopeStep (.seqStep (.scopeStep .cons))))
-  have run := run.tail (.seqStep (.scopeStep (.seqStep (.scopeStep (.seqStep .exit)))))
-  have run := run.tail (.seqStep (.scopeStep (.seqStep (.scopeStep .seqDone))))
-  have run := run.tail (.seqStep (.scopeStep (.seqStep .scopeDone)))
-  have run := run.tail (.seqStep (.scopeStep .seqDone))
-  have run := run.tail (.seqStep .scopeDone)
-  have run := run.tail .seqDone
-  have run := run.tail .cons
-  have run := run.tail (.seqStep assign)
-  exact (run.tail .seqDone).tail .nil
+  have run := run.tail .block
+  have run := run.tail (.initialize (.inl ⟨.int 8, rfl, rfl⟩))
+  have run := run.tail .block
+  have run := run.tail .exit
+  have run := run.tail (.leaveFrame rfl)
+  have run := run.tail (.leaveFrame rfl)
+  exact run.tail (.assign ⟨rfl, .inl ⟨.int 13, rfl, rfl⟩⟩)
 
--- Procedure entry also handles transfers to the implicit procedure label.
-example : Steps (entryConfig [.exit "proc", laterAssignment] entry (some "proc")) [] ⟨.terminal, entry⟩ :=
-  .tail (.tail (.tail (.tail .refl (.scopeStep .cons)) (.scopeStep (.seqStep .exit)))
-    (.scopeStep .seqDone)) .scopeDone
+-- Procedure entry handles transfers to the implicit procedure label.
+example : Steps (entryConfig [.exit "proc", laterAssignment] entry (some "proc")) [] ⟨.statements [] none, entry⟩ :=
+  .tail (.tail .refl .exit) (.leaveFrame rfl)
 
 private def oneGlobal : AST.Program := ⟨[.global ⟨"g", .int⟩ default], default⟩
 
