@@ -49,6 +49,7 @@ theorem binaryValue_int (op : BinaryOp) (a b : Int) :
     | .lt => .ok (.bool (decide (a < b))) | .le => .ok (.bool (decide (a ≤ b)))
     | .gt => .ok (.bool (decide (b < a))) | .ge => .ok (.bool (decide (b ≤ a)))
     | .eq => .ok (.bool (a == b)) | .ne => .ok (.bool (!(a == b)))
+    | .pair => .ok (.pair ⟨.int, a⟩ ⟨.int, b⟩)
     | _ => .error .wrongType := by
   cases op <;> rfl
 
@@ -57,6 +58,7 @@ theorem binaryValue_bool (op : BinaryOp) (a b : Bool) :
     | .and => .ok (.bool (a && b)) | .or => .ok (.bool (a || b))
     | .implies => .ok (.bool (!a || b)) | .iff | .eq => .ok (.bool (a == b))
     | .ne => .ok (.bool (!(a == b)))
+    | .pair => .ok (.pair ⟨.bool, a⟩ ⟨.bool, b⟩)
     | _ => .error .wrongType := by
   cases op <;> rfl
 
@@ -67,6 +69,7 @@ private theorem binaryValue_nat (op : BinaryOp) (a b : Nat) :
     | .lt => .ok (.bool (decide (a < b))) | .le => .ok (.bool (decide (a ≤ b)))
     | .gt => .ok (.bool (decide (b < a))) | .ge => .ok (.bool (decide (b ≤ a)))
     | .eq => .ok (.bool (a == b)) | .ne => .ok (.bool (!(a == b)))
+    | .pair => .ok (.pair ⟨.nat, a⟩ ⟨.nat, b⟩)
     | _ => .error .wrongType := by
   cases op <;> rfl
 
@@ -81,6 +84,7 @@ private theorem binaryValue_bitvec (op : BinaryOp) (width : Nat) (a b : BitVec w
     | .ge => .ok (.bool (decide (b.toNat ≤ a.toNat)))
     | .eq => .ok (.bool (decide (a = b)))
     | .ne => .ok (.bool (!(decide (a = b))))
+    | .pair => .ok (.pair ⟨.bitvec width, a⟩ ⟨.bitvec width, b⟩)
     | _ => .error .wrongType := by
   cases op <;> simp [Expression.binaryValue, Expression.atType, Expression.equalityValue,
     bind, pure, Except.bind, Except.pure, Value.bitvec] <;> rfl
@@ -92,6 +96,7 @@ private theorem binaryValue_real (op : BinaryOp) (a b : _root_.Real) :
     | .lt => .ok (.bool (decide (a < b))) | .le => .ok (.bool (decide (a ≤ b)))
     | .gt => .ok (.bool (decide (b < a))) | .ge => .ok (.bool (decide (b ≤ a)))
     | .eq => .ok (.bool (decide (a = b))) | .ne => .ok (.bool (!(decide (a = b))))
+    | .pair => .ok (.pair ⟨.real, a⟩ ⟨.real, b⟩)
     | _ => .error .wrongType := by
   cases op <;> try rfl
   by_cases h : b = 0 <;> simp [Expression.binaryValue, Expression.safeDivideReal, h] <;> rfl
@@ -99,49 +104,76 @@ private theorem binaryValue_real (op : BinaryOp) (a b : _root_.Real) :
 private theorem binaryValue_string (op : BinaryOp) (a b : String) :
     Expression.binaryValue op ⟨.string, a⟩ ⟨.string, b⟩ = match op with
     | .eq => .ok (.bool (a == b)) | .ne => .ok (.bool (!(a == b)))
+    | .pair => .ok (.pair ⟨.string, a⟩ ⟨.string, b⟩)
     | _ => .error .wrongType := by
   cases op <;> rfl
 
-private def typedBinary (range : SourceRange) (op : BinaryOp) (result operand : ValueType)
-    (a b : TypedExpr) : CompileM TypedExpr := do
-  return ⟨result, Expression.binary op (← a.expect operand range) (← b.expect operand range)⟩
+/-- Convert a source type only at the boundary of the supported Hoare fragment. -/
+private def scalarSort (range : SourceRange) (type : AST.TypeExpr) : CompileM ValueType := do
+  let some sort := interpretType type | reject range s!"Unsupported Hoare type: {repr type}"
+  unless scalar sort do reject range s!"Unsupported Hoare type: {repr type}"
+  return sort
 
-private def checkSort (range : SourceRange) (sort : ValueType) : CompileM Unit := do
-  unless scalar sort do reject range s!"Unsupported Hoare type: {repr sort}"
-
-private def addLocal (range : SourceRange) (binding : VarDecl) : CompileM Unit := do
-  checkSort range binding.sort
+private def addLocal (range : SourceRange) (source : AST.Binding) : CompileM VarDecl := do
+  let binding : VarDecl := ⟨source.name, ← scalarSort range source.type⟩
   fresh range binding
   modify fun scope => { scope with locals := scope.locals ++ [binding] }
+  return binding
 
 private def expr (e : AST.Expr) (unavailableUnderOld : List String := []) : CompileM TypedExpr := do
-  match e with
-  | .literal value _ => return literal value.toValue
-  | .variable reference range =>
-    let binding ← lookupBinding range reference
-    return ⟨binding.sort, Expression.read reference⟩
-  | .symbol _ range | .apply _ _ range =>
-    reject range "Function and constant expressions are unsupported by Hoare verification"
-  | .unary op sort operand range =>
-    let some result := Typing.unaryResult op sort |
-      reject range s!"Unary operator {repr op} is unsupported at {repr sort}"
-    return ⟨result, Expression.unary op (← (← expr operand unavailableUnderOld).expect sort range)⟩
-  | .binary op sort left right range =>
-    let some result := Typing.binaryResult op sort |
-      reject range s!"Binary operator {repr op} is unsupported at {repr sort}"
-    typedBinary range op result sort (← expr left unavailableUnderOld) (← expr right unavailableUnderOld)
-  | .conditional sort guard yes no range =>
-    checkSort range sort
-    return ⟨sort, Expression.conditional
-      (← (← expr guard unavailableUnderOld).expect .bool range)
-      (← (← expr yes unavailableUnderOld).expect sort range)
-      (← (← expr no unavailableUnderOld).expect sort range)⟩
-  | .old sort operand range =>
-    checkSort range sort
-    let value ← withScope do
-      modify fun scope => { scope with globals := Typing.globalsUnderOld scope.globals unavailableUnderOld }
-      (← expr operand unavailableUnderOld).expect sort range
-    return ⟨sort, Expression.old value⟩
+  let range := e.range
+  -- VerifiedAST also accepts hand-built programs. Check their annotations
+  -- against the compiled children before constructing a certificate.
+  let result : TypedExpr ← match e with
+    | .literal value _ => pure (literal value.toValue)
+    | .variable reference _ => do
+      let binding ← lookupBinding range reference
+      pure ⟨binding.sort, Expression.read reference⟩
+    | .ident name _ => reject range s!"Unresolved identifier '{name}'"
+    | AST.Expr.quant.forall .. | AST.Expr.quant.exists ..
+    | .lambda .. | .let_in .. | .pattern_match .. =>
+      reject range "Expression binders are unsupported by Hoare verification"
+    | .symbol .. | .apply .. =>
+      reject range "Function and constant expressions are unsupported by Hoare verification"
+    | .unary op operand _ => do
+      let arg ← expr operand unavailableUnderOld
+      match op with
+      | .not | .neg | .intToNat | .natToInt => pure ()
+      | _ => reject range s!"Unsupported unary operator {repr op}"
+      let some t := Typing.unaryResult op arg.sort.toTypeExpr |
+        reject range s!"Invalid unary operator {repr op} on {repr arg.sort}"
+      pure ⟨← scalarSort range t, Expression.unary op arg.eval⟩
+    | .binary op left right _ => do
+      let a ← expr left unavailableUnderOld
+      let b ← expr right unavailableUnderOld
+      match op with
+      | .add | .sub | .mul | .lt | .le | .gt | .ge | .eq | .ne
+      | .and | .or | .implies | .iff => pure ()
+      | .div | .mod =>
+        match a.sort with
+        | .nat | .real => pure ()
+        | _ => reject range "Unsupported division or modulus"
+      | _ => reject range s!"Unsupported binary operator {repr op}"
+      let some t := Typing.binaryResult op a.sort.toTypeExpr b.sort.toTypeExpr |
+        reject range s!"Invalid binary operator {repr op} on {repr a.sort} and {repr b.sort}"
+      pure ⟨← scalarSort range t, Expression.binary op a.eval b.eval⟩
+    | .ternary .. | .seqLiteral .. =>
+      reject range "Collection expressions are unsupported by Hoare verification"
+    | .optionNone .. =>
+      reject range "Option expressions are unsupported by Hoare verification"
+    | .conditional guard yes no _ => do
+      let cond ← (← expr guard unavailableUnderOld).expect .bool range
+      let a ← expr yes unavailableUnderOld
+      let b ← (← expr no unavailableUnderOld).expect a.sort range
+      pure ⟨a.sort, Expression.conditional cond a.eval b⟩
+    | .old operand _ => do
+      let a ← withScope do
+        modify fun scope => { scope with globals := Typing.globalsUnderOld VarDecl.name scope.globals unavailableUnderOld }
+        expr operand []
+      pure ⟨a.sort, Expression.old a.eval⟩
+  if let some t := e.type? then
+    let _ ← result.expect (← scalarSort range t) range
+  return result
 termination_by structural e
 
 private def boolean (e : AST.Expr) (unavailableUnderOld : List String := []) : CompileM Expression := do
@@ -188,10 +220,10 @@ mutual
     match s with
     | .initialize binding e source =>
       let rhs ← expr e
-      addLocal source.range binding
+      let binding ← addLocal source.range binding
       return ⟨.step (Transformer.initState binding (← rhs.expect binding.sort source.range)), []⟩
     | .declare binding source =>
-      addLocal source.range binding
+      let binding ← addLocal source.range binding
       return ⟨.arbitrary (fun (value : binding.sort.Carrier) =>
         .step (Transformer.initState binding (fun _ => .ok ⟨binding.sort, value⟩))), []⟩
     | .assign target e source =>
@@ -295,18 +327,18 @@ private def procedure (source : AST.Procedure) : CompileM Procedure :=
       reject range "Procedure metadata is unsupported by Hoare verification"
     unless source.typeParams.isEmpty do
       reject range "Polymorphic procedures are unsupported by Hoare verification"
-    for binding in source.inputs ++ source.outputs do
-      addLocal range binding
-    let specs ← contract source.specs source.inputs
+    let inputs ← source.inputs.mapM (addLocal range)
+    let outputs ← source.outputs.mapM (addLocal range)
+    let specs ← contract source.specs inputs
     let some body := source.body | reject range "Hoare verification requires a procedure body"
     modify fun scope => { scope with labels := [source.name] }
-    let compiled ← block body (source.inputs.map VarDecl.name)
-    return ⟨source.name, source.inputs, source.outputs, specs, .block source.name compiled.command⟩
+    let compiled ← block body (inputs.map VarDecl.name)
+    return ⟨source.name, inputs, outputs, specs, .block source.name compiled.command⟩
 
 private def declaration (compiled : List Procedure) : AST.Command → CompileM (List Procedure)
   | .global binding range => do
     unless compiled.isEmpty do reject range "Declare globals before procedures"
-    checkSort range binding.sort
+    let binding : VarDecl := ⟨binding.name, ← scalarSort range binding.type⟩
     fresh range binding
     modify fun scope => { scope with globals := scope.globals ++ [binding] }
     return compiled

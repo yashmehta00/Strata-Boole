@@ -39,13 +39,13 @@ entry satisfying `requires` is safe and every feasible normal return satisfies
 `ensures` and preserves globals outside `modifies`. Output bindings start with
 arbitrary values of their declared types. A declaration without a body has no
 implementation to certify. -/
-def MeetsContract (globals : List VarDecl) (procedure : Procedure)
+def MeetsContract (globals : List Binding) (procedure : Procedure)
     (context : ExecutionContext := {}) : Prop :=
   ∃ body, procedure.body = some body ∧
     ∀ initial : State,
       initial.WF (procedure.inputs ++ procedure.outputs) →
-      (globals.map VarDecl.name).Nodup →
-      initial.globals.map VarDecl.ofEntry = globals →
+      (globals.map Binding.name).Nodup →
+      initial.globals.map Binding.ofEntry = globals →
       let modified := procedure.modifiedGlobals
       let entry := initial.captureEntrySnapshots modified
       RequiresHold procedure entry context.functions →

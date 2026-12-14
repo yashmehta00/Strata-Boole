@@ -26,12 +26,22 @@ private def identityProgram : AST.Program :=
       inputs := [⟨"x", .int⟩]
       outputs := [⟨"r", .int⟩]
       body := some [.assign (.local "r") (.variable (.local "x"))]
-      specs := [.ensures (.binary .eq .int (.variable (.local "r")) (.variable (.local "x")))
+      specs := [.ensures (.binary .eq (.variable (.local "r")) (.variable (.local "x")))
         none false default] }] }
 
 -- This certificate starts from the target AST without parsing or adapting source.
 set_option experimental.vcgen true in
 example : VerifiedAST identityProgram "identity" := by
   boole_vcgen
+
+-- An inline claim cannot override a reference's type in a hand-built AST.
+private def staleAnnotation : AST.Program :=
+  { commands := [.procedure {
+      name := "stale"
+      inputs := [⟨"x", .int⟩]
+      outputs := [⟨"r", .int⟩]
+      body := some [.assign (.local "r") (.variable (.local "x") { type? := some .bool })] }] }
+
+example : (prepareAST staleAnnotation "stale").isOk = false := by cbv
 
 end Strata.Boole.Hoare

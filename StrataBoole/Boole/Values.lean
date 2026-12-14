@@ -5,6 +5,7 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 module
 
 public import Mathlib.Basic.Real.Basic
+public import StrataBoole.Boole.AST.BooleAST
 
 /-! # Shared native values and declarations for Boole semantics
 
@@ -18,7 +19,9 @@ Core uses `Strata.Util.Real`; correspondence with Mathlib’s `Real` remains fut
 public section
 namespace Strata.Boole.Semantics
 
-/-- Source type codes, independent of Core and of any execution semantics. -/
+export Strata.Boole.AST (Variable)
+
+/-- Types with a mathematical interpretation in the current semantics. -/
 inductive ValueType where
   | bool | int | nat | real | string | regex
   | bitvec (width : Nat)
@@ -26,6 +29,8 @@ inductive ValueType where
   | map (key value : ValueType)
   | sequence (element : ValueType)
   | set (element : ValueType)
+  | pair (first second : ValueType)
+  | option (element : ValueType)
   deriving DecidableEq, Repr, Inhabited
 
 instance : BEq ValueType := ⟨fun a b => decide (a = b)⟩
@@ -47,6 +52,8 @@ instance : LawfulBEq ValueType where
   | .map key value => key.Carrier → value.Carrier
   | .sequence element => List element.Carrier
   | .set element => element.Carrier → Prop
+  | .pair a b => a.Carrier × b.Carrier
+  | .option t => Option t.Carrier
 
 /-- A source value paired with its native mathematical carrier. The type code
 ensures that an integer contains an Int, a sequence contains a List, and so on. -/
@@ -61,21 +68,30 @@ structure Value where
 @[expose, match_pattern] def Value.real (value : _root_.Real) : Value := ⟨.real, value⟩
 @[expose, match_pattern] def Value.bitvec (width : Nat) (value : BitVec width) : Value := ⟨.bitvec width, value⟩
 
-/-- Named references distinguish local and global variables. -/
-inductive Variable where
-  | global (name : String)
-  | local (name : String)
-  deriving DecidableEq, Repr
+@[expose] def Value.pair (x y : Value) : Value := ⟨.pair x.sort y.sort, (x.data, y.data)⟩
+@[expose] def Value.some (x : Value) : Value := ⟨.option x.sort, Option.some x.data⟩
+@[expose] def Value.none (t : ValueType) : Value := ⟨.option t, Option.none⟩
 
-/-- A static source declaration, independent of any current runtime value. -/
+/-- A declaration after resolving its type to a runtime carrier. -/
 structure VarDecl where
   name : String
   sort : ValueType
   deriving DecidableEq, Repr
 
-/-- Forget a runtime entry's payload, retaining its name and current type. -/
-def VarDecl.ofEntry (entry : String × Value) : VarDecl :=
-  ⟨entry.1, entry.2.sort⟩
+/-- Recover the corresponding source type from a runtime sort. -/
+@[expose] def ValueType.toTypeExpr : ValueType → AST.TypeExpr
+  | .bool => .bool | .int => .int | .nat => .nat | .real => .real
+  | .string => .string | .regex => .regex | .bitvec w => .bitvec w
+  | .arrow a b => .arrow a.toTypeExpr b.toTypeExpr
+  | .map k v => .map k.toTypeExpr v.toTypeExpr
+  | .sequence a => .sequence a.toTypeExpr
+  | .set a => .set a.toTypeExpr
+  | .pair a b => .pair a.toTypeExpr b.toTypeExpr
+  | .option t => .option t.toTypeExpr
+
+/-- Forget the payload of a store entry when typing the state. -/
+def _root_.Strata.Boole.AST.Binding.ofEntry (entry : String × Value) : AST.Binding :=
+  ⟨entry.1, entry.2.sort.toTypeExpr⟩
 
 instance : Repr Value where
   reprPrec value _ := match value with

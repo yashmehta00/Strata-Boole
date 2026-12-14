@@ -71,7 +71,7 @@ def fresh (range : SourceRange) (binding : VarDecl) : CompileM Unit := do
   let scope ← get
   if binding.name.isEmpty || binding.name.contains ' ' then
     reject range "Variable names must be nonempty and contain no spaces"
-  unless Typing.freshName scope.locals scope.globals binding.name do
+  unless Typing.freshName VarDecl.name scope.locals scope.globals binding.name do
     reject range s!"Duplicate or shadowed variable '{binding.name}' is outside this fragment"
 
 def lookupBinding (range : SourceRange) (reference : Variable) : CompileM VarDecl := do

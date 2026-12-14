@@ -3,6 +3,7 @@ Copyright Strata Contributors
 SPDX-License-Identifier: Apache-2.0 OR MIT
 -/
 module
+import all StrataBoole.Boole.FrontendDraft.NameResolution
 
 import StrataDDM.Integration.Lean.HashCommands
 import StrataBoole.Boole.Hoare.Reflect
@@ -36,8 +37,9 @@ example : Expression.binaryValue .lt (.int 4) (.int 5) = .ok (.bool true) := rfl
 example : Expression.binaryValue .add (.int 4) (.bool true) = .error .wrongType := rfl
 
 -- The source annotation still constrains operations on otherwise compatible values.
-example : Expression.typedBinary .int .add
-    (Expression.constant (.nat 4)) (Expression.constant (.nat 5)) {} = .error .wrongType := rfl
+example : expressionMeaning
+    (.binary .add (.literal (.nat 4) { type? := some .int }) (.literal (.nat 5))) {} =
+    .error .wrongType := rfl
 
 -- Arithmetic, ordering, and equality all require the same bitvector width.
 example : Expression.binaryValue .add (.bitvec 8 4) (.bitvec 8 5) = .ok (.bitvec 8 9) := rfl
@@ -56,11 +58,11 @@ private def nested : State := (after.declare "inner" (.int 8)).update (.local "x
 example : (after.leaveScope entry.names).lookup (.local "x") = some (.int 5) := rfl
 example : ((nested.leaveScope after.names).leaveScope entry.names).lookup (.local "x") = some (.int 6) := rfl
 example : entry.WF [⟨"x", .int⟩] := by
-  simp [State.WF, State.bindings, VarDecl.ofEntry, entry, Value.int]
+  simp [State.WF, State.bindings, Binding.ofEntry, ValueType.toTypeExpr, entry, Value.int]
 example : ¬ entry.WF [⟨"x", .bool⟩] := by
-  simp [State.WF, State.bindings, VarDecl.ofEntry, entry, Value.int]
+  simp [State.WF, State.bindings, Binding.ofEntry, ValueType.toTypeExpr, entry, Value.int]
 example : (State.mk [] [("x", .nat 4)] []).WF [⟨"x", .nat⟩] := by
-  simp [State.WF, State.bindings, VarDecl.ofEntry, Value.nat]
+  simp [State.WF, State.bindings, Binding.ofEntry, ValueType.toTypeExpr, Value.nat]
 
 -- EvalExpr is the graph of the shared mathematical evaluator.
 example : EvalExpr { locals := [("x", .nat 4)] } (.variable (.local "x")) (.nat 4) := rfl
@@ -70,22 +72,24 @@ example (value : Value) : EvalExpr { locals := [("x", value)] } (.variable (.loc
 
 private def number (n : Nat) : AST.Expr := .literal (.int n)
 private def sourceNumber (n : Nat) : Boole.Expr := .natToInt default ⟨default, n⟩
-private def addition : AST.Expr := .binary .add .int (number 4) (number 5)
+private def addition : AST.Expr := .binary .add (number 4) (number 5)
 
-example : ExprTyped [] [] addition .int := ⟨rfl, rfl, rfl⟩
+example : ExprTyped [] [] addition .int := by
+  simp [ExprTyped, Expr.type?, Expr.info, addition, number, binaryResult, literalSort]
+  decide
 example : EvalExpr {} addition (.int 9) := rfl
 
 -- Function arguments use the surrounding expression's variable scope.
 example : ExprTyped [⟨"x", .int⟩] []
     (.apply (.symbol "f") (.variable (.local "x"))) .bool
-    [.function { name := "f", parameters := [⟨"arg", .builtin .int, false⟩], result := .builtin .bool }] := by
-  exact ⟨.int, by simp [ExprTyped], by simp [ExprTyped]⟩
+    [.function { name := "f", parameters := [⟨"arg", .int, false⟩], result := .bool }] := by
+  exact ⟨Or.inl rfl, .int, by simp [ExprTyped, Expr.type?, Expr.info], by simp [ExprTyped, Expr.type?, Expr.info]⟩
 
 -- The global is visible normally, but a precondition cannot read its snapshot.
 example : ExprTyped [] [⟨"g", .int⟩] (.variable (.global "g")) .int [] ["g"] := by
-  simp [ExprTyped]
-example : ¬ ExprTyped [] [⟨"g", .int⟩] (.old .int (.variable (.global "g"))) .int [] ["g"] := by
-  simp [ExprTyped, globalsUnderOld]
+  simp [ExprTyped, Expr.type?, Expr.info]
+example : ¬ ExprTyped [] [⟨"g", .int⟩] (.old (.variable (.global "g"))) .int [] ["g"] := by
+  simp [ExprTyped, Expr.type?, Expr.info, globalsUnderOld]
 
 -- Both real addition spellings build the same recursive expression.
 example (left right : Boole.Expr) :
@@ -94,11 +98,14 @@ example (left right : Boole.Expr) :
 
 -- The lexical context resolves every index before evaluation.
 example :
-    readExpr { locals := ["inner", "outer"] }
+    readExpr { locals := [⟨"inner", .int⟩, ⟨"outer", .int⟩] }
       (.add_expr default (.int default) (.bvar default 1) (.bvar default 0)) =
-    .ok (.binary .add .int (.variable (.local "outer")) (.variable (.local "inner"))) := rfl
+    .ok (.binary .add
+      (.variable (.local "outer") { type? := some .int })
+      (.variable (.local "inner") { type? := some .int })
+      { type? := some .int }) := by cbv
 
-example : (readExpr { locals := ["x"] } (.bvar default 7)).isOk = false := by
+example : (readExpr { locals := [⟨"x", .int⟩] } (.bvar default 7)).isOk = false := by
   cbv
 
 -- Hoare uses the same native operations.
@@ -131,28 +138,25 @@ example (a b : _root_.Real) (h : b ≠ 0) :
 
 private def zeroState : State := { locals := [("a", .real 4), ("b", .real 0)] }
 private def badDivision : AST.Expr :=
-  .binary .div .real (.variable (.local "a")) (.variable (.local "b"))
+  .binary .div (.variable (.local "a")) (.variable (.local "b"))
 
 -- Real division is well typed even when its execution encounters a zero divisor.
 example : ExprTyped [⟨"a", .real⟩, ⟨"b", .real⟩] [] badDivision .real := by
-  simp [ExprTyped, badDivision, binaryResult]
+  simp [ExprTyped, Expr.type?, Expr.info, badDivision, binaryResult]
+  decide
 
 example : readExpr {} (.fracLit default ⟨default, 3⟩ ⟨default, 2⟩) =
-    .ok (.literal (.real (mkRat 3 2))) := by
-  rw [readExpr.eq_def]
-  rfl
+    .ok (.literal (.real (mkRat 3 2)) { type? := some .real }) := by cbv
 
 example : readExpr {} (.fracLit default ⟨default, 3⟩ ⟨default, 0⟩) =
-    .error ⟨default, "fracLit: denominator must be non-zero"⟩ := by
-  rw [readExpr.eq_def]
-  rfl
+    .error ⟨default, "fracLit: denominator must be non-zero"⟩ := by cbv
 
 private def badAssign : Statement :=
   .assign (.local "a") badDivision
 
 private theorem divisionError : EvalExprError zeroState badDivision .divisionByZero := by
-  simp [EvalExprError, expressionMeaningWith, badDivision, Expression.read, zeroState,
-    Expression.typedBinary, Expression.evalBinary, Expression.binaryValue, Expression.safeDivideReal,
+  simp [EvalExprError, expressionMeaningWith, expressionMeaningIn, badDivision, Expression.read, zeroState,
+    Expression.binary, Expression.annotated, Expr.type?, Expr.info, Expression.evalBinary, Expression.binaryValue, Expression.safeDivideReal,
     State.lookup, Store.lookup, Value.real, bind, Except.bind]
   rfl
 
@@ -169,7 +173,7 @@ example : ¬ RuntimeSafe ⟨.statements [badAssign] none, zeroState⟩ := by
 
 -- Conditional evaluation never evaluates an unselected erroneous arm.
 example : EvalExpr zeroState
-    (.conditional .int (.literal (.bool true)) (number 7) badDivision) (.int 7) := rfl
+    (.conditional (.literal (.bool true)) (number 7) badDivision) (.int 7) := rfl
 
 private def passed : Condition := ⟨entry, .literal (.bool true), none⟩
 example : Step ⟨.statements [.assert passed.expression passed.label] none, entry⟩
@@ -188,12 +192,11 @@ private def nondetIf : Statement :=
   .branch none [laterAssignment] []
 
 example :
-    readStatement { locals := ["x"] } (.if_statement default ⟨default, none⟩ (.condNondet default)
+    readStatement { locals := [⟨"x", .int⟩] } (.if_statement default ⟨default, none⟩ (.condNondet default)
       (.block default ⟨default, #[.assign default ⟨default, none⟩ (.int default)
-        (.lhsIdent default ⟨default, "x"⟩) (sourceNumber 99)]⟩) (.else0 default)) = .ok nondetIf := by
-  simp [readStatement, readBlock, readStatements, readSource, readGuard, readTarget,
-    readExpr, bind, Except.bind, pure, Except.pure,
-    nondetIf, laterAssignment, number, sourceNumber]
+        (.lhsIdent default ⟨default, "x"⟩) (sourceNumber 99)]⟩) (.else0 default)) =
+    .ok (.branch none [.assign (.local "x") (.literal (.int 99) { type? := some .int })] []) := by
+  cbv
 
 -- A nondeterministic guard admits both branches, including an absent else.
 example : Step ⟨.statements [nondetIf] none, after⟩ [] ⟨.statements [laterAssignment] (some (.block none after.names [] none)), after⟩ :=
@@ -247,19 +250,19 @@ example : ¬ AssumptionsHold [.assume failed, .assert failed] := by
   intro assumptions
   have evaluation := assumptions.1
   unfold Condition.Holds EvalExpr failed at evaluation
-  simp [expressionMeaningWith, Literal.toValue, Expression.constant, Value.bool] at evaluation
+  simp [expressionMeaningWith, expressionMeaningIn, Expression.annotated, Expr.type?, Expr.info, Literal.toValue, Expression.constant, Value.bool] at evaluation
 
 private def badCheck : AST.Expr :=
-  .binary .eq .real badDivision (.variable (.local "b"))
+  .binary .eq badDivision (.variable (.local "b"))
 
 example : Step ⟨.statements [.assert badCheck none] none, zeroState⟩
     [] ⟨.failure (some .divisionByZero), zeroState⟩ := by
   refine Step.assert (.inr ⟨.divisionByZero, ?_, rfl, rfl⟩)
   have err := divisionError
   unfold EvalExprError at err ⊢
-  change Expression.typedBinary .real .eq (expressionMeaningWith (fun _ => none) badDivision [])
+  change Expression.binary .eq (expressionMeaningWith (fun _ => none) badDivision [])
     (Expression.read (.local "b")) zeroState = _
-  unfold Expression.typedBinary Expression.evalBinary
+  unfold Expression.binary Expression.evalBinary
   rw [err]
   rfl
 
@@ -299,13 +302,13 @@ private def retained : Except AdapterError Boole.AST.Program → Bool
   | .ok ⟨[.global ⟨"g", .int⟩ _, .procedure proc], _⟩ =>
     match proc.specs, proc.decreases, proc.body with
     | [.modifies ["g"] _, .requires _ _ _ _,
-        .ensures (.binary .eq _ (.variable (.global "g") _)
-          (.binary .add _ (.old _ (.variable (.global "g") _) _) (.variable (.local "r") _) _) _) _ _ _],
+        .ensures (.binary .eq (.variable (.global "g") _)
+          (.binary .add (.old (.variable (.global "g") _) _) (.variable (.local "r") _) _) _) _ _ _],
         some (.variable (.local "x") _),
         some [.declare ⟨"a", .int⟩ _, .declare ⟨"b", .int⟩ _,
           .initialize ⟨"y", .int⟩ (.variable (.local "x") _) _,
           .loop _ [.initialize ⟨"z", .int⟩ (.variable (.local "y") _) _,
-            .assign (.local "y") (.binary .sub _ (.variable (.local "z") _) _ _) _]
+            .assign (.local "y") (.binary .sub (.variable (.local "z") _) _ _) _]
             ⟨[⟨some "nonneg", _, _⟩], some (.variable (.local "y") _)⟩ _,
           .assign (.local "r") (.variable (.local "y") _) _,
           .assign (.global "g") _ _, .call "driver" [(.variable (.local "y") _)] [.local "r"] _] => true
@@ -342,10 +345,10 @@ private def parsedTopLevel : Boole.Hoare.Source := boole% topLevelSource
 private def topLevelPreserved : Except AdapterError Boole.AST.Program → Bool
   | .ok ⟨[
       .typeDeclaration "Element" [] _,
-      .typeAlias "Number" [] [] (.builtin .int) _,
+      .typeAlias "Number" [] [] .int _,
       .datatypes [⟨"Box", ["T"], [⟨"MkBox", [⟨"value", .parameter "T", false⟩]⟩]⟩] _,
-      .constant "first" (.builtin .int) none false _,
-      .constant "second" (.builtin .int) (some (.literal (.int 2) _)) true _,
+      .constant "first" .int none false _,
+      .constant "second" .int (some (.literal (.int 2) _)) true _,
       .function identity, .function plusOne, .function unspecified, .function chosen,
       .recursiveFunctions [countdown] _, .axiom axiomDecl, .lemma lemmaDecl,
       .distinct [.symbol "first" _, .symbol "second" _] (some "pairwise") _,
@@ -356,12 +359,12 @@ private def topLevelPreserved : Except AdapterError Boole.AST.Program → Bool
         axiomDecl.label, axiomDecl.condition, lemmaDecl.label, lemmaDecl.condition with
     | "identity", ["T"], .parameter "T", [⟨"x", .parameter "T", false⟩],
         some (.expression (.variable (.local "x") _)),
-        "plusOne", some (.expression (.binary .add .int (.variable (.local "x") _) (.literal (.int 1) _) _)),
-        "unspecified", none, "chosen", some (.choice ⟨"z", .builtin .int, false⟩
-          (.binary .eq .int (.variable (.local "z") _) (.variable (.local "x") _) _)),
+        "plusOne", some (.expression (.binary .add (.variable (.local "x") _) (.literal (.int 1) _) _)),
+        "unspecified", none, "chosen", some (.choice ⟨"z", .int, false⟩
+          (.binary .eq (.variable (.local "z") _) (.variable (.local "x") _) _)),
         "countdown", some (.variable (.local "x") _),
         some (.expression (.apply (.symbol "countdown" _) (.variable (.local "x") _) _)),
-        some "positive", .binary .gt .int
+        some "positive", .binary .gt
           (.apply (.symbol "plusOne" _) (.variable (.local "x") _) _) (.variable (.local "x") _) _,
         some "trivial", .literal (.bool true) _ => true
     | _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ => false
@@ -372,9 +375,9 @@ example : topLevelPreserved (readProgram parsedTopLevel.ast parsedTopLevel.names
 
 private def addFunction : AST.Function :=
   { name := "add"
-    parameters := [⟨"x", .builtin .int, false⟩, ⟨"y", .builtin .int, false⟩]
-    result := .builtin .int
-    body := some (.expression (.binary .add .int (.variable (.local "x")) (.variable (.local "y")))) }
+    parameters := [⟨"x", .int, false⟩, ⟨"y", .int, false⟩]
+    result := .int
+    body := some (.expression (.binary .add (.variable (.local "x")) (.variable (.local "y")))) }
 
 private def addCall : AST.Expr :=
   .apply (.apply (.symbol "add") (.variable (.local "result"))) (.literal (.int 2))
@@ -387,7 +390,7 @@ private def callBody : List Statement :=
    .assign (.local "out") (.variable (.local "in"))]
 
 private def callPost : AST.Expr :=
-  .binary .eq .int (.old .int (.variable (.global "g"))) (.literal (.int 11))
+  .binary .eq (.old (.variable (.global "g"))) (.literal (.int 11))
 
 private def callee : AST.Procedure :=
   { name := "write"
@@ -475,7 +478,7 @@ example : Steps ⟨.statements [writeCall] none, callCaller⟩
   have run := run.tail (postStep _)
   exact run.tail (.leaveFrame rfl)
 
-example : EvalExpr writeAfter (.old .int (.variable (.global "g"))) (.int 10) calls.functions := rfl
+example : EvalExpr writeAfter (.old (.variable (.global "g"))) (.int 10) calls.functions := rfl
 
 -- A failed check drops the call frame and the caller's pending assignment.
 private def calleeFailure : AST.Expr := .literal (.bool false)
@@ -519,23 +522,23 @@ example : Step ⟨.statements [.call "missing" [] []] none, callCaller⟩ []
 
 -- Argument errors occur in the caller before entering the callee scope.
 example : Step ⟨.statements [.call "write"
-    [.unary .natToInt .nat (.binary .div .nat (.literal (.nat 1)) (.literal (.nat 0)))]
+    [.unary .natToInt (.binary .div (.literal (.nat 1)) (.literal (.nat 0)))]
     [.local "result"]] none, callCaller⟩ [] ⟨.failure (some .divisionByZero), callCaller⟩ calls :=
   .call rfl
 
 private def rootRequires : AST.Expr :=
-  .binary .eq .int (.variable (.global "g")) (.symbol "initialAlias")
+  .binary .eq (.variable (.global "g")) (.symbol "initialAlias")
 
 private def rootProcedure : AST.Procedure :=
   { name := "root", inputs := [], outputs := [⟨"result", .int⟩], body := some [writeCall]
     specs := [.requires rootRequires (some "root requires") false default,
       .modifies ["g"] default,
-      .ensures (.binary .eq .int (.variable (.local "result")) (number 5)) none false default] }
+      .ensures (.binary .eq (.variable (.local "result")) (number 5)) none false default] }
 
 private def startupProgram : AST.Program :=
   { commands := [.procedure rootProcedure, .global ⟨"g", .int⟩ default,
-      .constant "initial" (.builtin .int) (some (number 11)) false {},
-      .constant "initialAlias" (.builtin .int) (some (.symbol "initial")) false {},
+      .constant "initial" .int (some (number 11)) false {},
+      .constant "initialAlias" .int (some (.symbol "initial")) false {},
       .function addFunction, .procedure callee] }
 
 private noncomputable def startupContext := startupProgram.commands.foldl ExecutionContext.addCommand {}
@@ -569,7 +572,7 @@ private def declarationLibrary : List AST.Command :=
    .axiom { condition := calleeFailure },
    .recursiveFunctions [{
      name := "recursive"
-     result := .builtin .int
+     result := .int
      body := some (.expression (.symbol "recursive")) }] {},
    .procedure { name := "external", inputs := [], outputs := [], body := none }]
 
@@ -613,7 +616,7 @@ example :
       [.initialize ⟨"temp", .int⟩ (number 8),
        .block [.exit "outer", .assert (.literal (.bool false)) none] "inner",
        laterAssignment] "outer",
-      .assign (.local "x") (.binary .add .int (.variable (.local "x")) (number 9))] none, entry⟩
+      .assign (.local "x") (.binary .add (.variable (.local "x")) (number 9))] none, entry⟩
     Steps start [] ⟨.statements [] none, entry.update (.local "x") (.int 13)⟩ := by
   intro start
   have run := Steps.refl (config := start) (context := {})
@@ -634,13 +637,13 @@ private def oneGlobal : AST.Program := ⟨[.global ⟨"g", .int⟩ default], def
 -- A declaration extends the scope for the following assignment.
 example : BlockTyped oneGlobal []
     [.declare ⟨"x", .int⟩, .assign (.local "x") (.literal (.int 1))] := by
-  simp [BlockTyped, StatementTyped, localsAfter, ExprTyped, literalSort, Writable, freshName, writeAllowed, oneGlobal, Program.globals]
+  simp [BlockTyped, StatementTyped, localsAfter, ExprTyped, Expr.type?, Expr.info, literalSort, Writable, freshName, writeAllowed, oneGlobal, Program.globals]
 
 example : StatementTyped oneGlobal [] (.branch none [] []) := by
   simp [StatementTyped, BlockTyped]
 
 example : ¬ StatementTyped oneGlobal [] (.loop none [] { decreases := some (.literal (.bool true)) }) := by
-  simp [StatementTyped, ExprTyped, literalSort]
+  simp [StatementTyped, ExprTyped, Expr.type?, Expr.info, literalSort]
 
 example : StatementTyped oneGlobal [⟨"x", .int⟩] (.havoc (.local "x")) := by
   simp [StatementTyped, Writable, writeAllowed]
@@ -664,13 +667,13 @@ example : CommandTyped oneGlobal [] (.procedure {
   refine ⟨_, rfl, ?_⟩
   simp [BlockTyped, StatementTyped, Writable, writeAllowed]
 
-private def baseConstant : AST.Command := .constant "base" (.builtin .int) (some (number 1)) false {}
-private def aliasConstant : AST.Command := .constant "alias" (.builtin .int) (some (.symbol "base")) false {}
+private def baseConstant : AST.Command := .constant "base" .int (some (number 1)) false {}
+private def aliasConstant : AST.Command := .constant "alias" .int (some (.symbol "base")) false {}
 
 example : CommandTyped { commands := [baseConstant, aliasConstant] } [baseConstant] aliasConstant := by
-  simp [CommandTyped, ExprTyped, baseConstant, aliasConstant]
+  simp [CommandTyped, ExprTyped, Expr.type?, Expr.info, baseConstant, aliasConstant]
 example : ¬ CommandTyped { commands := [aliasConstant, baseConstant] } [] aliasConstant := by
-  simp [CommandTyped, ExprTyped, aliasConstant]
+  simp [CommandTyped, ExprTyped, Expr.type?, Expr.info, aliasConstant]
 
 -- The procedure's modifies clause and inputs determine which targets can be written.
 example : ¬ Writable oneGlobal [] (.global "g") .int := by simp [Writable, writeAllowed]

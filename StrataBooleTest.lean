@@ -75,3 +75,4 @@ import StrataBooleTest.variable_bind_test_getbvarexpr
 import StrataBooleTest.hoare
 import StrataBooleTest.hoare_reals
 import StrataBooleTest.sos_values
+import StrataBooleTest.native_ast

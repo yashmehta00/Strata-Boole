@@ -56,7 +56,10 @@ inductive RuntimeError where
   | duplicateLocal (name : String)
   | wrongType
   | divisionByZero
+  | emptyOption
+  | nonExhaustiveMatch
   | unsupportedExpression
+  | unsupportedType (type : AST.TypeExpr)
   | invalidCall (procedure : String)
   | functionPrecondition (function : String)
   deriving Repr
@@ -72,10 +75,10 @@ def State.names (state : State) : List String := state.locals.map Prod.fst
 def State.leaveScope (state : State) (entryNames : List String) : State :=
   { state with locals := state.locals.filter fun (name, _) => entryNames.contains name }
 
-def State.bindings (state : State) : List VarDecl := state.locals.map VarDecl.ofEntry
+def State.bindings (state : State) : List AST.Binding := state.locals.map AST.Binding.ofEntry
 
 /-- Local declarations agree with the store, in lexical order. -/
-def State.WF (bindings : List VarDecl) (state : State) : Prop :=
-  (bindings.map VarDecl.name).Nodup ∧ state.bindings = bindings
+def State.WF (bindings : List AST.Binding) (state : State) : Prop :=
+  (bindings.map AST.Binding.name).Nodup ∧ state.bindings = bindings
 
 end Strata.Boole.Semantics

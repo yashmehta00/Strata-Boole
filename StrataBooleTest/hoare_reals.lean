@@ -3,6 +3,10 @@ Copyright Strata Contributors
 SPDX-License-Identifier: Apache-2.0 OR MIT
 -/
 module
+import all StrataBoole.Boole.Typing
+import all StrataBoole.Boole.AST.ASTAdapter
+import all StrataBoole.Boole.AST.BooleAST
+import all StrataBoole.Boole.FrontendDraft.NameResolution
 
 import all StrataBoole.Boole.Hoare.Certificate
 import all StrataBoole.Boole.Hoare.Compile
@@ -152,7 +156,7 @@ example : (compileAST {
     commands := [.global ⟨"g", .int⟩ default, .procedure {
       name := "bad_precondition", inputs := [], outputs := [], body := some []
       specs := [.modifies ["g"] default, .requires
-        (.binary .eq .int (.old .int (.variable (.global "g"))) (.literal (.int 0)))
+        (.binary .eq (.old (.variable (.global "g"))) (.literal (.int 0)))
         none false default] }]
     }).isOk = false := by
   cbv

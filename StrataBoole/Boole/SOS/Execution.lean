@@ -71,9 +71,15 @@ the starting configuration, the events emitted, and the next configuration.
 All moves in a statement run use the same program context. -/
 inductive Step : Configuration → Trace → Configuration → (context : ExecutionContext := {}) → Prop where
   -- An uninitialized local ranges over the carrier of its declared sort.
-  | declare (value : binding.sort.Carrier) :
+  | declare {binding : Binding} {sort : ValueType} (interpreted : interpretType binding.type = some sort)
+      (value : sort.Carrier) :
       Step ⟨.statements (.declare binding source :: rest) stack, state⟩ []
-        ⟨.statements rest stack, state.declare binding.name ⟨binding.sort, value⟩⟩ context
+        ⟨.statements rest stack, state.declare binding.name ⟨sort, value⟩⟩ context
+
+  -- A declaration with no known carrier cannot choose an initial value.
+  | declareUnsupported {binding : Binding} (missing : interpretType binding.type = none) :
+      Step ⟨.statements (.declare binding source :: rest) stack, state⟩ []
+        ⟨.failure (some (.unsupportedType binding.type)), state⟩ context
 
   | initialize {next : Configuration} :
       (
@@ -209,11 +215,11 @@ inductive Step : Configuration → Trace → Configuration → (context : Execut
          let some procedure := context.procedure name | throw invalid
          let some body := procedure.body | throw invalid
          let inputs ← arguments.mapM fun arg => expressionMeaningWith context.functions arg [] state
-         let outputs : List (String × Variable) := (procedure.outputs.map VarDecl.name).zip targets
+         let outputs : List (String × Variable) := (procedure.outputs.map Binding.name).zip targets
          let some initialOutputs :=
            outputs.mapM (fun (result, destination) => (state.lookup destination).map (result, ·))
            | throw invalid
-         let callee := { state with locals := (procedure.inputs.map VarDecl.name).zip inputs ++ initialOutputs }
+         let callee := { state with locals := (procedure.inputs.map Binding.name).zip inputs ++ initialOutputs }
          return (checkedBody procedure body false name, callee.captureEntrySnapshots procedure.modifiedGlobals,
            .returnTo name state.locals state.snapshots outputs rest stack)
        next = match entered with

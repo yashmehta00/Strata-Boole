@@ -20,13 +20,13 @@ The usual form of $c$ is $\mathrm{statements}(P,K)$, with a list of pending stat
 
 ## The Boole AST
 
-`Control` holds statements from Boole's target AST. An assignment has a named destination and an expression. Variable references identify local or global slots, and operator nodes contain Boole expressions. [BooleAST.lean](../AST/BooleAST.lean)
+`Control` holds statements from Boole's target AST. An assignment has a named destination and an expression. Variable references identify local or global slots, and each type-checked expression carries its result type. The evaluator dispatches operators on the operand values and checks the result against its annotation when present. [BooleAST.lean](../AST/BooleAST.lean)
 
-The generated parser tree currently represents some names by index and uses separate encodings for operations that share a meaning. The adapter resolves those names and normalizes the nodes before execution, while preserving declarations, contracts, and source information. It reports conversion failures explicitly. A future Boole-owned parser can produce the target AST directly, preserving the interface used by the SOS and Hoare. [AST guide](../AST/README.md) · [ASTAdapter.lean](../AST/ASTAdapter.lean)
+The generated parser tree currently represents some names by index and uses separate encodings for operations that share a meaning. The adapter resolves those names and normalizes the nodes before execution, while preserving declarations, contracts, and source information. It reports conversion failures explicitly. A future Boole-owned parser can produce the target AST directly, preserving the interface used by the SOS and Hoare. [AST guide](../AST/AST-adaptation-brief.md) · [ASTAdapter.lean](../AST/ASTAdapter.lean)
 
 ## State and expression evaluation
 
-A `Value` pairs a Boole type code with a value of the corresponding Lean carrier. For example, `Value.int 5` contains the Boole type code `.int` and the Lean `Int` value 5. Reals use Mathlib’s `Real`. A `VarDecl` records a slot’s name and type, while a `Store` holds its current value. [Values.lean](../Values.lean)
+A `Value` pairs a Boole type code with a value of the corresponding Lean carrier. For example, `Value.int 5` contains the Boole type code `.int` and the Lean `Int` value 5. Reals use Mathlib’s `Real`. A source `Binding` records a name and a `TypeExpr`. The partial function `interpretType` determines its runtime sort. A `Store` holds current values. [Values.lean](../Values.lean)
 
 Boole's `State` has three stores, written $\sigma = (G,L,O)$. The first two are `globals` and `locals`. The third, `snapshots`, records the entry values of the globals in the active procedure's `modifies` clauses. An ordinary read or write uses the slot's local or global store. Within `old(e)`, a snapshotted global is read from $O$ first. Other variables retain their ordinary lookup behavior. [State.lean](../State.lean) · [Expression meanings](../Expressions.lean)
 
@@ -44,6 +44,20 @@ $$
 `EvalExpr` and `EvalExprError` are these two judgments. A statement uses the result for its entire expression in one step. For example, an assignment of `x + 1` evaluates the addition and writes the result in the same step. Real and natural division by zero produce a runtime error. [Language.lean](Language.lean) · [Expressions.lean](../Expressions.lean)
 
 This read-only boundary lets Hoare use the same states, values, and primitive expression meanings. A future command denotation over the target AST can use them too. The existing `Interpretation/` development uses an earlier interface. Strata Core takes the same approach to expressions. Its statement semantics uses `Expression.eval`, which delegates to `Lambda.LExpr.denoteEval`. [Hoare compiler](../Hoare/Compile.lean) · [Pinned Core expression semantics](https://github.com/strata-org/Strata/blob/f64935eb433c9c099a9aee1091777b9b3fac755f/Strata/Languages/Core/Expressions.lean#L84)
+
+### Pattern matching
+
+`Expression.matchPattern` produces a list of local bindings on success and
+`none` on mismatch. `evalMatchArms` evaluates only the first matching body.
+Its bindings shadow outer locals for that body. A mismatch discards all
+partial bindings. A runtime error in the scrutinee or selected body propagates
+immediately. An exhausted arm list reports `nonExhaustiveMatch`.
+
+The default model handles pairs and options using Lean products and options.
+Reading `get(none)` reports `emptyOption`. For named constructors,
+`expressionMeaningIn` accepts a model-specific `ConstructorView` that exposes
+the constructor and its fields. The default SOS reports `unsupportedExpression`
+for such inspection until named datatypes have a runtime interpretation.
 
 ## Statement rules
 
@@ -64,7 +78,7 @@ $$
 }
 $$
 
-The error case has the same slot premise. If the evaluator returns an error, control becomes `failure` with that error and the state stays unchanged. An initialized declaration uses the same evaluate-then-write order to add a local. An uninitialized declaration admits any value of its declared type. [Assignment and declaration rules](Execution.lean)
+The error case has the same slot premise. If the evaluator returns an error, control becomes `failure` with that error and the state stays unchanged. An initialized declaration uses the same evaluate-then-write order to add a local. An uninitialized declaration admits any value of its interpreted type. If no carrier is available, execution reports `unsupportedType`. [Assignment and declaration rules](Execution.lean)
 
 `havoc` changes the source of the value. The old slot fixes its type, and each value of that type gives a successor.
 
@@ -163,12 +177,32 @@ The declarative judgments in `Typing.lean` give the static premises for reasonin
 
 ## Adequacy with lowered Core
 
-The adequacy goal compares **each Boole run with a matching run of the lowered, checked Core procedure**. The executions can use different numbers of steps. Their observations and relevant states must agree. For example, a global slot in Boole becomes an extra parameter in Core, with modified globals passed as `inout`. [Adequacy.lean](Adequacy.lean) · [Lowering](../../Verify.lean)
+Let $p$ be a Boole procedure with a body and $q$ its checked Core translation. The main adequacy goal is
 
-`PrefixCorrespondence` compares finite prefixes. `CompletionCorrespondence` also requires Core to finish normally when Boole does. Given prefix correspondence, the assertion-failure theorem finds the corresponding false assertion in a Core prefix, even though Core's raw assertion step can continue. The full result is still open. Its state relation needs to cover globals and snapshots, and calls need to account for Boole exposing intermediate callee steps while Core's transparent call rule runs the body to completion. Partial operations also require an account of definedness across lowering. [Adequacy goals](Adequacy.lean) · [Pinned Core statement semantics](https://github.com/strata-org/Strata/blob/f64935eb433c9c099a9aee1091777b9b3fac755f/Strata/Languages/Core/StatementSemantics.lean#L164)
+$$
+\operatorname{ProcedureCorrect}(q) \implies \operatorname{MeetsContract}(p).
+$$
+
+[`ProcedureCorrect`](Adequacy/CoreCorrectness.lean) abbreviates Strata’s `ProcedureAssertsValidOnTraces.denote` with the default entry parameters. From an admitted entry, each assertion on a finite execution prefix must hold whenever the assumptions preceding it hold. On a terminating run, Core appends the non-free postconditions as assertions in the return state. A later false assumption cannot excuse an earlier failed assertion. Neither guarantee requires termination.
+
+**Where the Hoare theorem fits.** For a structured procedure in the checked output, Strata’s Hoare connection turns `contractTriple` into `ProcedureCorrect`. Checker soundness supplies the required monotypes. Thus the [original adequacy theorem](Adequacy.lean) follows from the same execution comparison as the operational theorem.
+
+### What the proof needs from lowering
+
+[ExecutionCorrespondence](Adequacy/Correspondence.lean) relates each relevant Boole execution to a Core execution. One Boole step may take several Core steps.
+
+1. **Entry.** Each typed Boole entry satisfying `requires` needs a Core environment satisfying Strata’s `ProcEntryEnv`. The environment must respect visible axioms, parameters, globals and entry snapshots. Modified globals become Core `inout` parameters.
+2. **Failure.** A violated assertion or feasible runtime error must expose an invalid Core trace. The [trace comparison](Adequacy/Traces.lean) preserves source observations in order and permits additional Core assertions. For example, a division error needs a failing check where the division executes.
+3. **Return.** Each feasible normal return needs a reachable Core return. Matching the postconditions transfers the non-free `ensures` clauses. The simulation must also show that globals outside `modifies` retain their entry values.
+
+**Proved.** Given these correspondences, `ExecutionCorrespondence.meetsContract` transfers Core’s operational guarantee to Boole. The [simulation proof](Adequacy/Simulation.lean) lifts local step matches to the failure and return obligations. The two [adequacy theorems](Adequacy.lean) use this proof once for both routes.
+
+**Open.** Construct [`LoweringLemmas`](Adequacy/Lowering.lean) for the actual translator. This requires matching the checked declaration, building its entry environment, establishing expression agreement and simulating the translated body. A proof can restrict the supported procedures without changing `ProgramWellFormed`.
+
+For statements with closely matching execution rules, `PrefixCorrespondence` gives a stronger comparison of every intermediate state. This can be too strong for calls. Boole steps inside the callee while Core runs a transparent callee to completion in one command step. A failure before a diverging callee finishes needs particular attention. [Pinned Core statement semantics](https://github.com/strata-org/Strata/blob/f64935eb433c9c099a9aee1091777b9b3fac755f/Strata/Languages/Core/StatementSemantics.lean#L164)
 
 ## Current scope
 
 - **Execution.** Constrained choice, source for-loops, and coverage statements still need rules. Recursive and unspecified functions can be declared. Their evaluation remains open.
 - **Memory.** Variables currently name slots directly. Pointer operations and aliasing would require an environment from names to locations and a store from locations to values, so several references can address the same mutable cell.
-- **Proofs.** The declarative rules and proof statements are in place for the current fragment. Typechecker soundness, runtime progress and preservation, Hoare soundness against the SOS, and lowering adequacy remain to be proved.
+- **Proofs.** Expression determinism, startup, body-entry typing and Core checker erasure are proved. Expression type soundness, typing of the scheduled contract checks, progress and preservation, Hoare soundness against the SOS, and the lowering correspondence remain open.

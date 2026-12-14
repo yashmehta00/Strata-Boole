@@ -4,6 +4,10 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 -/
 
 module
+import all StrataBoole.Boole.Typing
+import all StrataBoole.Boole.AST.ASTAdapter
+import all StrataBoole.Boole.AST.BooleAST
+import all StrataBoole.Boole.FrontendDraft.NameResolution
 
 import all StrataBoole.Boole.Hoare.Certificate
 import all StrataBoole.Boole.Hoare.Compile
@@ -42,7 +46,8 @@ spec {
 #end
 
 theorem max2_correct : VerifiedSource (boole% maximum) "max2" := by
-  boole_vcgen <;> grind
+  boole_vcgen
+  grind
 
 def counting :=
 #strata
@@ -60,7 +65,8 @@ spec { requires n >= 0; ensures r == n; }
 #end
 
 theorem counting_correct : VerifiedSource (boole% counting) "count" := by
-  boole_vcgen <;> grind
+  boole_vcgen
+  grind
 
 def framed :=
 #strata
@@ -85,7 +91,8 @@ spec {
 #end
 
 theorem framed_correct : VerifiedSource (boole% framed) "inc" := by
-  boole_vcgen <;> grind
+  boole_vcgen
+  grind
 
 def nestedLoops :=
 #strata
@@ -138,7 +145,7 @@ spec { ensures r == x + 1; }
 #end
 
 theorem scoped_correct : VerifiedSource (boole% scopedProgram) "scoped" := by
-  boole_vcgen <;> grind
+  boole_vcgen
 
 def nondeterministic :=
 #strata
@@ -155,7 +162,8 @@ spec { ensures r >= 0; }
 #end
 
 theorem nondeterministic_correct : VerifiedSource (boole% nondeterministic) "pick" := by
-  boole_vcgen <;> grind
+  boole_vcgen
+  grind
 
 def toggle :=
 #strata
@@ -166,7 +174,7 @@ spec { ensures r == !b; free ensures false; }
 #end
 
 theorem toggle_correct : VerifiedSource (boole% toggle) "toggle" := by
-  boole_vcgen <;> grind
+  boole_vcgen
 
 def add8 :=
 #strata
@@ -177,7 +185,8 @@ spec { ensures r == b + a; }
 #end
 
 theorem add8_correct : VerifiedSource (boole% add8) "add8" := by
-  boole_vcgen <;> simp [BitVec.add_comm]
+  boole_vcgen
+  simp [BitVec.add_comm]
 
 def natAddition :=
 #strata
@@ -188,7 +197,7 @@ spec { ensures r == 5; }
 #end
 
 theorem natAddition_correct : VerifiedSource (boole% natAddition) "natAddition" := by
-  boole_vcgen <;> decide
+  boole_vcgen
 
 def localChoice :=
 #strata
@@ -203,7 +212,8 @@ spec { ensures r >= 0; }
 #end
 
 theorem localChoice_correct : VerifiedSource (boole% localChoice) "localChoice" := by
-  boole_vcgen <;> grind
+  boole_vcgen
+  grind
 
 def unreachable :=
 #strata

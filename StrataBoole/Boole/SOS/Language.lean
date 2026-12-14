@@ -52,9 +52,13 @@ def EvalGuard (state : State) (guard : Option Expr) (result : Except RuntimeErro
   | none, .ok _ => True
   | none, .error _ => False
 
-/-- A statement to prove, not an established determinism theorem. -/
+/-- A fixed state and function environment determine at most one successful result. -/
 def ExpressionDeterminism : Prop :=
   ∀ state expression first second functions,
     EvalExpr state expression first functions → EvalExpr state expression second functions → first = second
+
+theorem expressionDeterminism : ExpressionDeterminism := by
+  intro state expression first second functions left right
+  exact Except.ok.inj (left.symm.trans right)
 
 end Strata.Boole.SOS

@@ -6,140 +6,431 @@ module
 
 public import Batteries.Data.List.Basic
 public import StrataBoole.Boole
-public import StrataBoole.Boole.AST.BooleAST
+public import StrataBoole.Boole.FrontendDraft.NameResolution
 public import StrataDDM.Util.DecimalRat
 import all StrataDDM.Util.DecimalRat
-import all StrataBoole.Boole.Values
 
 /-! Convert the generated grammar to Boole's source AST. -/
 
 public section
 namespace Strata.Boole.AST
-open Strata.Boole.Semantics
 open StrataDDM
 
-/-- Decode native source types. Named/abstract type interpretation remains future work. -/
-@[expose] def sourceSort : Boole.Type → Option ValueType
-  | .bool _ => some .bool | .int _ => some .int | .nat _ => some .nat
-  | .real _ => some .real | .string _ => some .string | .regex _ => some .regex
-  | .bv _ width => match width with
-    | .W1 _ => some (.bitvec 1) | .W8 _ => some (.bitvec 8)
-    | .W16 _ => some (.bitvec 16) | .W32 _ => some (.bitvec 32)
-    | .W64 _ => some (.bitvec 64) | .W128 _ => some (.bitvec 128)
-    | _ => none
-  | .arrow _ a b => ValueType.arrow <$> sourceSort a <*> sourceSort b
-  | .Map _ value key => ValueType.map <$> sourceSort key <*> sourceSort value
-  | .Sequence _ element => ValueType.sequence <$> sourceSort element
-  | .Set _ element => ValueType.set <$> sourceSort element
-  | _ => none
-termination_by structural ty => ty
+abbrev AdapterError := ResolutionError
 
 @[cbv_eval] private theorem decimal_toRat (d : StrataDDM.Decimal) :
     d.toRat = if d.exponent < 0 then mkRat d.mantissa (10 ^ d.exponent.natAbs)
       else Rat.ofInt (d.mantissa * 10 ^ d.exponent.natAbs) := rfl
 
-/-- A syntax conversion failure, reported before an execution starts. -/
-structure AdapterError where
-  range : SourceRange
-  message : String
-  deriving Repr
-
-/-- Lexical names only. The innermost local occupies index zero. -/
+/-- The adapter retains lexical declarations for standalone expressions and blocks. The innermost local occupies index zero. -/
 structure ReadScope where
   names : GlobalContext := {}
-  locals : List String := []
-  globals : List String := []
+  locals : List Binding := []
+  globals : List Binding := []
+  commands : List Command := []
   recursiveFunctions : List String := []
+  typeParams : List String := []
 
-private def readSort (range : SourceRange) (ty : Boole.Type) : Except AdapterError ValueType :=
-  match sourceSort ty with
-  | some sort => .ok sort
-  | none => .error ⟨range, "Unsupported source type"⟩
+mutual
 
-private def binary (range : SourceRange) (op : BinaryOp) (sort : Except AdapterError ValueType)
-    (left right : Except AdapterError Expr) : Except AdapterError Expr := do
-  return .binary op (← sort) (← left) (← right) range
+/-- Resolve type variables and restore source argument order in every type position. -/
+def readType (scope : ReadScope) (type : Boole.Type) :
+    Except AdapterError TypeExpr := do
+  match type with
+  | .bvar range index =>
+    let some name := scope.typeParams.reverse[index]? | throw ⟨range, "Unknown type parameter"⟩
+    return .parameter name
+  | .tvar _ name => return .parameter name
+  | .fvar range index ⟨args⟩ =>
+    let some (name, _) := scope.names.vars[index]? | throw ⟨range, "Unknown type constructor"⟩
+    -- DDM stores arguments of applied types in reverse order.
+    return .named name (← readTypeList scope args).reverse
+  | .arrow _ domain codomain =>
+    return .arrow (← readType scope domain) (← readType scope codomain)
+  | .Map _ value key =>
+    return .map (← readType scope key) (← readType scope value)
+  | .Sequence _ element => return .sequence (← readType scope element)
+  | .Set _ element => return .set (← readType scope element)
+  | .pair _ second first =>
+    return .pair (← readType scope first) (← readType scope second)
+  | .option _ element => return .option (← readType scope element)
+  | .bool _ => return .bool
+  | .int _ => return .int
+  | .nat _ => return .nat
+  | .real _ => return .real
+  | .string _ => return .string
+  | .regex _ => return .regex
+  | .bv range width =>
+    match width with
+    | .W1 _ => return .bitvec 1
+    | .W8 _ => return .bitvec 8
+    | .W16 _ => return .bitvec 16
+    | .W32 _ => return .bitvec 32
+    | .W64 _ => return .bitvec 64
+    | .W128 _ => return .bitvec 128
+    | _ => throw ⟨range, "Unsupported bitvector width"⟩
+  | other => throw ⟨other.toAst.ann, "Expected a type, got a width marker"⟩
+termination_by structural type
+
+private def readTypeList (scope : ReadScope) : List Boole.Type → Except AdapterError (List TypeExpr)
+  | [] => .ok []
+  | x :: xs => do return (← readType scope x) :: (← readTypeList scope xs)
+termination_by structural xs => xs
+
+end
+
+private def readBinding (scope : ReadScope) (binding : BooleDDM.Bind SourceRange) : Except AdapterError Binding :=
+  match binding with
+  | .bind_mk range name types type => do
+    if types.val.isSome then throw ⟨range, "Polymorphic variable bindings are unsupported"⟩
+    return ⟨name.val, ← readType scope type⟩
+
+private def readMonoBinding (scope : ReadScope) : BooleDDM.MonoBind SourceRange → Except AdapterError Binding
+  | .mono_bind_mk _ name type => do return ⟨name.val, ← readType scope type⟩
+
+private def readLocalBinding (scope : ReadScope) (range : SourceRange) (binding : Binding) :
+    Except AdapterError Binding :=
+  if scope.locals.any (·.name == binding.name) then
+    .error ⟨range, s!"Duplicate local name '{binding.name}'"⟩
+  else .ok binding
+
+private def readDeclList (range : SourceRange) (scope : ReadScope) :
+    BooleDDM.DeclList SourceRange → Except AdapterError (List Binding × ReadScope)
+  | .declAtom _ source => do
+    let binding ← readLocalBinding scope range (← readBinding scope source)
+    return ([binding], { scope with locals := binding :: scope.locals })
+  | .declPush _ rest source => do
+    let (bindings, scope) ← readDeclList range scope rest
+    let binding ← readLocalBinding scope range (← readBinding scope source)
+    return (bindings ++ [binding], { scope with locals := binding :: scope.locals })
+
+/-- An expression binder may shadow an outer local. Names within the same
+group must be distinct. DDM numbers the last declaration first. -/
+private def readBinders (range : SourceRange) (scope : ReadScope)
+    (decls : BooleDDM.DeclList SourceRange) : Except AdapterError (List Binding × ReadScope) := do
+  let (bindings, inner) ← readDeclList range { scope with locals := [] } decls
+  return (bindings, { scope with locals := inner.locals ++ scope.locals })
+
+mutual
+
+private def readPattern (scope : ReadScope) :
+    BooleDDM.Pattern SourceRange → Except AdapterError Pattern
+  | .pattern_wild _ => pure .wildcard
+  | .pattern_none _ => pure .none
+  | .pattern_var _ name type => do return .bind ⟨name.val, ← readType scope type⟩
+  | .pattern_pair _ a b => do return .pair (← readPattern scope a) (← readPattern scope b)
+  | .pattern_some _ p => do return .some (← readPattern scope p)
+  | .pattern_ctor _ name ⟨_, ⟨args⟩⟩ => do return .ctor name.val (← readPatterns scope args)
+termination_by structural pattern => pattern
+
+private def readPatterns (scope : ReadScope) :
+    List (BooleDDM.Pattern SourceRange) → Except AdapterError (List Pattern)
+  | [] => pure []
+  | p :: ps => do return (← readPattern scope p) :: (← readPatterns scope ps)
+termination_by structural patterns => patterns
+
+end
+
+private def readArmPattern (scope : ReadScope) (source : BooleDDM.Pattern SourceRange) :
+    Except AdapterError (Pattern × ReadScope) := do
+  let pattern ← readPattern scope source
+  let names := pattern.bindings.map Binding.name
+  unless names.Nodup do throw ⟨source.toAst.ann, "Duplicate binding in pattern"⟩
+  return (pattern, { scope with locals := pattern.bindings.reverse ++ scope.locals })
+
+-- Lean also uses this budget to generate readSyntax's equation lemmas on demand.
+set_option maxHeartbeats 1200000 in
+mutual
 
 /-- Convert the whole expression and resolve lexical names before execution. -/
-def readExpr (scope : ReadScope) : Boole.Expr → Except AdapterError Expr
-  | .natToInt range n => .ok (.literal (.int n.val) range)
-  | .btrue range => .ok (.literal (.bool true) range)
-  | .bfalse range => .ok (.literal (.bool false) range)
-  | .strLit range s => .ok (.literal (.string s.val) range)
-  | .realLit range d => .ok (.literal (.real d.val.toRat) range)
+private def readSyntax (scope : ReadScope) : Boole.Expr → Except AdapterError Expr
+  | .natToInt range n => .ok (.literal (.int n.val) { range })
+  | .btrue range => .ok (.literal (.bool true) { range })
+  | .bfalse range => .ok (.literal (.bool false) { range })
+  | .strLit range s => .ok (.literal (.string s.val) { range })
+  | .realLit range d => .ok (.literal (.real d.val.toRat) { range })
   | .fracLit range numerator denominator =>
     if denominator.val = 0 then .error ⟨range, "fracLit: denominator must be non-zero"⟩
-    else .ok (.literal (.real (mkRat (Int.ofNat numerator.val) denominator.val)) range)
-  | .bv1Lit range n => .ok (.literal (.bitvec 1 (BitVec.ofNat 1 n.val)) range)
-  | .bv8Lit range n => .ok (.literal (.bitvec 8 (BitVec.ofNat 8 n.val)) range)
-  | .bv16Lit range n => .ok (.literal (.bitvec 16 (BitVec.ofNat 16 n.val)) range)
-  | .bv32Lit range n => .ok (.literal (.bitvec 32 (BitVec.ofNat 32 n.val)) range)
-  | .bv64Lit range n => .ok (.literal (.bitvec 64 (BitVec.ofNat 64 n.val)) range)
-  | .bv128Lit range n => .ok (.literal (.bitvec 128 (BitVec.ofNat 128 n.val)) range)
+    else .ok (.literal (.real (mkRat (Int.ofNat numerator.val) denominator.val)) { range })
+  | .bv1Lit range n => .ok (.literal (.bitvec 1 (BitVec.ofNat 1 n.val)) { range })
+  | .bv8Lit range n => .ok (.literal (.bitvec 8 (BitVec.ofNat 8 n.val)) { range })
+  | .bv16Lit range n => .ok (.literal (.bitvec 16 (BitVec.ofNat 16 n.val)) { range })
+  | .bv32Lit range n => .ok (.literal (.bitvec 32 (BitVec.ofNat 32 n.val)) { range })
+  | .bv64Lit range n => .ok (.literal (.bitvec 64 (BitVec.ofNat 64 n.val)) { range })
+  | .bv128Lit range n => .ok (.literal (.bitvec 128 (BitVec.ofNat 128 n.val)) { range })
   | .bvar range index => do
-    if let some name := scope.locals[index]? then
-      return .variable (.local name) range
+    if let some binding := scope.locals[index]? then
+      return .variable (.local binding.name) { range }
     let some name := scope.recursiveFunctions[index - scope.locals.length]?
       | throw ⟨range, s!"Unknown local index {index}"⟩
-    return .symbol name range
+    return .symbol name { range }
   | .fvar range index => do
     let some (name, kind) := scope.names.vars[index]?
       | throw ⟨range, s!"Unknown global index {index}"⟩
-    if scope.globals.contains name then return .variable (.global name) range
+    if scope.globals.any (·.name == name) then return .variable (.global name) { range }
     match kind with
-    | .expr _ => return .symbol name range
+    | .expr _ => return .symbol name { range }
     | _ => throw ⟨range, s!"Unsupported free reference '{name}'"⟩
+  | .forall range ds body | .forall_unicode range ds body => do
+    let (bindings, inner) ← readBinders range scope ds
+    return Expr.quant.forall bindings [] (← readSyntax inner body) { range }
+  | .forallT range ds ts body | .forall_unicodeT range ds ts body => do
+    let (bindings, inner) ← readBinders range scope ds
+    return Expr.quant.forall bindings (← readTriggers inner ts) (← readSyntax inner body) { range }
+  | .exists range ds body | .exists_unicode range ds body => do
+    let (bindings, inner) ← readBinders range scope ds
+    return Expr.quant.exists bindings [] (← readSyntax inner body) { range }
+  | .existsT range ds ts body | .exists_unicodeT range ds ts body => do
+    let (bindings, inner) ← readBinders range scope ds
+    return Expr.quant.exists bindings (← readTriggers inner ts) (← readSyntax inner body) { range }
+  | .match_expr range _ _ e p body ⟨_, ⟨arms⟩⟩ => do
+    let scrutinee ← readSyntax scope e
+    let (pattern, inner) ← readArmPattern scope p
+    let first := (pattern, ← readSyntax inner body)
+    return .pattern_match scrutinee (first :: (← readMatchArms scope arms)) { range }
+  | .matches_expr range _ e p => do
+    let (pattern, _) ← readArmPattern scope p
+    return .pattern_match (← readSyntax scope e)
+      [(pattern, .literal (.bool true) { range }), (.wildcard, .literal (.bool false) { range })] { range }
+  | .matches_expr_and range _ e p body => do
+    let (pattern, inner) ← readArmPattern scope p
+    return .pattern_match (← readSyntax scope e)
+      [(pattern, ← readSyntax inner body), (.wildcard, .literal (.bool false) { range })] { range }
+  | .matches_expr_impl range _ e p body => do
+    let (pattern, inner) ← readArmPattern scope p
+    return .pattern_match (← readSyntax scope e)
+      [(pattern, ← readSyntax inner body), (.wildcard, .literal (.bool true) { range })] { range }
+  | .lambda range _ ds body => do
+    let (bindings, inner) ← readBinders range scope ds
+    return .lambda bindings (← readSyntax inner body) { range }
+  | .let_in_expr range source value body => do
+    let binding ← readMonoBinding scope source
+    let inner := { scope with locals := binding :: scope.locals }
+    return .let_in binding (← readSyntax scope value) (← readSyntax inner body) { range }
   | .app range f a | .apply_expr range _ _ f a => do
-    return .apply (← readExpr scope f) (← readExpr scope a) range
-  | .not range a => do return .unary .not .bool (← readExpr scope a) range
-  | .neg_expr range ty a => do return .unary .neg (← readSort range ty) (← readExpr scope a) range
-  | .add_expr range ty a b => binary range .add (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .sub_expr range ty a b => binary range .sub (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .mul_expr range ty a b => binary range .mul (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .div_expr range ty a b => binary range .div (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .mod_expr range ty a b => binary range .mod (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .lt range ty a b => binary range .lt (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .le range ty a b => binary range .le (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .gt range ty a b => binary range .gt (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .ge range ty a b => binary range .ge (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .equal range ty a b => binary range .eq (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .not_equal range ty a b => binary range .ne (readSort range ty) (readExpr scope a) (readExpr scope b)
-  | .and range a b => binary range .and (.ok .bool) (readExpr scope a) (readExpr scope b)
-  | .or range a b => binary range .or (.ok .bool) (readExpr scope a) (readExpr scope b)
-  | .implies range a b => binary range .implies (.ok .bool) (readExpr scope a) (readExpr scope b)
-  | .equiv range a b => binary range .iff (.ok .bool) (readExpr scope a) (readExpr scope b)
-  | .if range ty guard yes no => do
-    return .conditional (← readSort range ty) (← readExpr scope guard)
-      (← readExpr scope yes) (← readExpr scope no) range
-  | .nat_toInt range a => do return .unary .natToInt .nat (← readExpr scope a) range
-  | .nat_fromInt range a => do return .unary .intToNat .int (← readExpr scope a) range
-  | .nat_add range a b => binary range .add (.ok .nat) (readExpr scope a) (readExpr scope b)
-  | .nat_sub range a b => binary range .sub (.ok .nat) (readExpr scope a) (readExpr scope b)
-  | .nat_mul range a b => binary range .mul (.ok .nat) (readExpr scope a) (readExpr scope b)
-  | .nat_div range a b => binary range .div (.ok .nat) (readExpr scope a) (readExpr scope b)
-  | .nat_mod range a b => binary range .mod (.ok .nat) (readExpr scope a) (readExpr scope b)
-  | .nat_lt range a b => binary range .lt (.ok .nat) (readExpr scope a) (readExpr scope b)
-  | .nat_le range a b => binary range .le (.ok .nat) (readExpr scope a) (readExpr scope b)
-  | .nat_gt range a b => binary range .gt (.ok .nat) (readExpr scope a) (readExpr scope b)
-  | .nat_ge range a b => binary range .ge (.ok .nat) (readExpr scope a) (readExpr scope b)
-  | .unaryArithReal range (.real_neg _) a => do return .unary .neg .real (← readExpr scope a) range
-  | .binaryArithBasicReal range f a b =>
-    let op := match f with | .real_add _ => BinaryOp.add | .real_sub _ => .sub | .real_mul _ => .mul
-    binary range op (.ok .real) (readExpr scope a) (readExpr scope b)
-  | .binaryArithDivModReal range (.real_div _) a b =>
-    binary range .div (.ok .real) (readExpr scope a) (readExpr scope b)
-  | .binaryCmpBaseReal range f a b =>
+    return .apply (← readSyntax scope f) (← readSyntax scope a) { range }
+  | .not range a => do return .unary .not (← readSyntax scope a) { range }
+  | .neg_expr range _ a => do return .unary .neg (← readSyntax scope a) { range }
+  | .add_expr range _ a b => do
+    return .binary .add (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .sub_expr range _ a b => do
+    return .binary .sub (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .mul_expr range _ a b => do
+    return .binary .mul (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .div_expr range _ a b => do
+    return .binary .div (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .mod_expr range _ a b => do
+    return .binary .mod (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .lt range _ a b => do
+    return .binary .lt (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .le range _ a b => do
+    return .binary .le (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .gt range _ a b => do
+    return .binary .gt (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .ge range _ a b => do
+    return .binary .ge (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .equal range _ a b => do
+    return .binary .eq (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .not_equal range _ a b => do
+    return .binary .ne (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .ext_equal range _ a b => do
+    return .binary .extEq (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .and range a b => do return .binary .and (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .or range a b => do return .binary .or (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .implies range a b => do return .binary .implies (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .equiv range a b => do return .binary .iff (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .if range _ guard yes no => do
+    return .conditional (← readSyntax scope guard)
+      (← readSyntax scope yes) (← readSyntax scope no) { range }
+  | .bvnot range _ a => do return .unary .bitNot (← readSyntax scope a) { range }
+  | .bvand range _ a b => do
+    return .binary .bitAnd (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvor range _ a b => do
+    return .binary .bitOr (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvxor range _ a b => do
+    return .binary .bitXor (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvshl range _ a b => do
+    return .binary .shl (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvushr range _ a b => do
+    return .binary .logicalShr (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvsshr range _ a b => do
+    return .binary .arithmeticShr (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvsdiv range _ a b => do
+    return .binary .signedDiv (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvsmod range _ a b => do
+    return .binary .signedMod (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvslt range _ a b => do
+    return .binary .signedLt (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvsle range _ a b => do
+    return .binary .signedLe (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvsgt range _ a b => do
+    return .binary .signedGt (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .bvsge range _ a b => do
+    return .binary .signedGe (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .as_uint range _ a => do return .unary .asUInt (← readSyntax scope a) { range }
+  | .as_sint range _ a => do return .unary .asSInt (← readSyntax scope a) { range }
+  | .as_bv1 range a => do return .unary (.intToBitvec 1) (← readSyntax scope a) { range }
+  | .as_bv8 range a => do return .unary (.intToBitvec 8) (← readSyntax scope a) { range }
+  | .as_bv16 range a => do return .unary (.intToBitvec 16) (← readSyntax scope a) { range }
+  | .as_bv32 range a => do return .unary (.intToBitvec 32) (← readSyntax scope a) { range }
+  | .as_bv64 range a => do return .unary (.intToBitvec 64) (← readSyntax scope a) { range }
+  | .as_bv128 range a => do return .unary (.intToBitvec 128) (← readSyntax scope a) { range }
+  | .unaryArithInt range (.int_neg _) a => do return .unary .neg (← readSyntax scope a) { range }
+  | .binaryArithBasicInt range f a b => do
     let op := match f with
-      | .real_lt _ => BinaryOp.lt | .real_le _ => .le | .real_gt _ => .gt | .real_ge _ => .ge
-    binary range op (.ok .real) (readExpr scope a) (readExpr scope b)
-  | .old range ty a => do return .old (← readSort range ty) (← readExpr scope a) range
+      | .int_add _ => BinaryOp.add | .int_sub _ => BinaryOp.sub | .int_mul _ => BinaryOp.mul
+    return .binary op (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .binaryArithDivModInt range f a b => do
+    let op := match f with
+      | .int_div _ => BinaryOp.div | .int_mod _ => BinaryOp.mod
+    return .binary op (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .binaryCmpBaseInt range f a b => do
+    let op := match f with
+      | .int_lt _ => BinaryOp.lt | .int_le _ => BinaryOp.le
+      | .int_gt _ => BinaryOp.gt | .int_ge _ => BinaryOp.ge
+    return .binary op (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .nat_toInt range a => do return .unary .natToInt (← readSyntax scope a) { range }
+  | .nat_fromInt range a => do return .unary .intToNat (← readSyntax scope a) { range }
+  | .nat_add range a b => do return .binary .add (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .nat_sub range a b => do return .binary .sub (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .nat_mul range a b => do return .binary .mul (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .nat_div range a b => do return .binary .div (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .nat_mod range a b => do return .binary .mod (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .nat_lt range a b => do return .binary .lt (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .nat_le range a b => do return .binary .le (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .nat_gt range a b => do return .binary .gt (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .nat_ge range a b => do return .binary .ge (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .unaryArithReal range (.real_neg _) a => do return .unary .neg (← readSyntax scope a) { range }
+  | .binaryArithBasicReal range f a b => do
+    let op := match f with
+      | .real_add _ => BinaryOp.add | .real_sub _ => BinaryOp.sub | .real_mul _ => BinaryOp.mul
+    return .binary op (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .binaryArithDivModReal range (.real_div _) a b =>
+    do return .binary .div (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .binaryCmpBaseReal range f a b => do
+    let op := match f with
+      | .real_lt _ => BinaryOp.lt | .real_le _ => BinaryOp.le
+      | .real_gt _ => BinaryOp.gt | .real_ge _ => BinaryOp.ge
+    return .binary op (← readSyntax scope a) (← readSyntax scope b) { range }
+  | .map_const range k _ x => do
+    return .unary (.mapConst (← readType scope k)) (← readSyntax scope x) { range }
+  | .map_get range _ _ m i => do
+    return .binary .mapGet
+      (← readSyntax scope m) (← readSyntax scope i) { range }
+  | .map_set range _ _ m i x => do
+    return .ternary .mapSet
+      (← readSyntax scope m) (← readSyntax scope i) (← readSyntax scope x) { range }
+  | .seq_length range _ xs => do
+    return .unary .seqLength (← readSyntax scope xs) { range }
+  | .seq_drop_first range _ xs => do
+    return .unary .seqDropFirst (← readSyntax scope xs) { range }
+  | .seqSelectOp range _ op xs i => do
+    let check := match op with
+      | .seq_select _ => BoundsCheck.checked
+      | .seq_select_unsafe _ => .unchecked
+    return .binary (.seqSelect check) (← readSyntax scope xs) (← readSyntax scope i) { range }
+  | .seqUpdateOp range _ op xs i x => do
+    let check := match op with
+      | .seq_update _ => BoundsCheck.checked
+      | .seq_update_unsafe _ => .unchecked
+    return .ternary (.seqUpdate check)
+      (← readSyntax scope xs) (← readSyntax scope i) (← readSyntax scope x) { range }
+  | .seqSliceOp range _ op xs n => do
+    let op := match op with
+      | .seq_take _ => BinaryOp.seqTake .checked
+      | .seq_take_unsafe _ => .seqTake .unchecked
+      | .seq_drop _ => .seqDrop .checked
+      | .seq_drop_unsafe _ => .seqDrop .unchecked
+    return .binary op (← readSyntax scope xs) (← readSyntax scope n) { range }
+  | .seq_skip range _ xs n => do
+    return .binary (.seqDrop .checked) (← readSyntax scope xs) (← readSyntax scope n) { range }
+  | .seq_subrange range _ xs lo hi => do
+    return .ternary .seqSubrange
+      (← readSyntax scope xs) (← readSyntax scope lo) (← readSyntax scope hi) { range }
+  | .seq_append range _ xs x => do
+    return .binary .seqAppend (← readSyntax scope xs) (← readSyntax scope x) { range }
+  | .seq_build range _ xs x => do
+    return .binary .seqBuild (← readSyntax scope xs) (← readSyntax scope x) { range }
+  | .seq_contains range _ xs x => do
+    return .binary .seqContains (← readSyntax scope xs) (← readSyntax scope x) { range }
+  | .seq_empty range t => do return .seqLiteral (← readType scope t) [] { range }
+  | .seq_empty_int range => .ok (.seqLiteral .int [] { range })
+  | .seq_of_int range ⟨_, ⟨xs⟩⟩ => do
+    return .seqLiteral .int (← readExprList scope xs) { range }
+  | .seq_empty_bv8 range => .ok (.seqLiteral (.bitvec 8) [] { range })
+  | .seq_of_bv8 range ⟨_, ⟨xs⟩⟩ => do
+    return .seqLiteral (.bitvec 8) (← readExprList scope xs) { range }
+  | .seq_empty_bv16 range => .ok (.seqLiteral (.bitvec 16) [] { range })
+  | .seq_of_bv16 range ⟨_, ⟨xs⟩⟩ => do
+    return .seqLiteral (.bitvec 16) (← readExprList scope xs) { range }
+  | .seq_empty_bv32 range => .ok (.seqLiteral (.bitvec 32) [] { range })
+  | .seq_of_bv32 range ⟨_, ⟨xs⟩⟩ => do
+    return .seqLiteral (.bitvec 32) (← readExprList scope xs) { range }
+  | .seq_empty_bv64 range => .ok (.seqLiteral (.bitvec 64) [] { range })
+  | .seq_of_bv64 range ⟨_, ⟨xs⟩⟩ => do
+    return .seqLiteral (.bitvec 64) (← readExprList scope xs) { range }
+  | .pair_mk range _ _ x y => do
+    return .binary .pair
+      (← readSyntax scope x) (← readSyntax scope y) { range }
+  | .pair_fst range _ _ p => do
+    return .unary .fst (← readSyntax scope p) { range }
+  | .pair_snd range _ _ p => do
+    return .unary .snd (← readSyntax scope p) { range }
+  | .pair_isPair range _ _ p => do
+    return .unary .isPair (← readSyntax scope p) { range }
+  | .option_some range _ x => do
+    return .unary .optionSome (← readSyntax scope x) { range }
+  | .option_none range t => do return .optionNone (← readType scope t) { range }
+  | .option_isSome range _ x => do
+    return .unary .isSome (← readSyntax scope x) { range }
+  | .option_isNone range _ x => do
+    -- Both nodes refer to the same source test. The operand occurs exactly once.
+    return .unary .not (.unary .isSome (← readSyntax scope x) { range }) { range }
+  | .option_get range _ x => do
+    return .unary .optionGet (← readSyntax scope x) { range }
+  | .option_getOrElse range _ x d => do
+    return .binary .getOrElse (← readSyntax scope x) (← readSyntax scope d) { range }
+  | .old range _ a => do return .old (← readSyntax scope a) { range }
   | expr => .error ⟨expr.toAst.ann, "Unsupported source expression"⟩
 termination_by structural expr => expr
 
+private def readMatchArms (scope : ReadScope) :
+    List (BooleDDM.MatchRest SourceRange) → Except AdapterError (List (Pattern × Expr))
+  | [] => pure []
+  | .match_tail_arm _ p body :: rest => do
+    let (pattern, inner) ← readArmPattern scope p
+    return (pattern, ← readSyntax inner body) :: (← readMatchArms scope rest)
+termination_by structural arms => arms
+
+private def readExprList (scope : ReadScope) : List Boole.Expr → Except AdapterError (List Expr)
+  | [] => .ok []
+  | x :: xs => do return (← readSyntax scope x) :: (← readExprList scope xs)
+termination_by structural xs => xs
+
+private def readTrigger (scope : ReadScope) :
+    BooleDDM.TriggerGroup SourceRange → Except AdapterError (List Expr)
+  | .trigger _ ⟨_, ⟨xs⟩⟩ => readExprList scope xs
+termination_by structural group => group
+
+private def readTriggers (scope : ReadScope) :
+    BooleDDM.Triggers SourceRange → Except AdapterError (List (List Expr))
+  | .triggersAtom _ group => do return [← readTrigger scope group]
+  | .triggersPush _ rest group => do
+    return (← readTriggers scope rest) ++ [← readTrigger scope group]
+termination_by structural groups => groups
+
+end
+
+-- Generate the unfolding equation once for proofs that simplify adapted programs.
+private theorem readExpr_int_add (scope : ReadScope) (r : SourceRange) (x y : Boole.Expr) :
+    readSyntax scope (.binaryArithBasicInt r (.int_add r) x y) =
+      readSyntax scope (.add_expr r (.int r) x y) := by
+  rw [readSyntax.eq_def, readSyntax.eq_def scope (.add_expr r (.int r) x y)]
+
 private def readTarget (scope : ReadScope) (range : SourceRange) (name : String) :
     Except AdapterError Variable :=
-  if scope.locals.contains name then .ok (.local name)
-  else if scope.globals.contains name then .ok (.global name)
+  if scope.locals.any (·.name == name) then .ok (.local name)
+  else if scope.globals.any (·.name == name) then .ok (.global name)
   else .error ⟨range, s!"Unknown assignment target '{name}'"⟩
 
 private def readLabel (label : Option (BooleDDM.Label SourceRange)) : Option String :=
@@ -147,19 +438,19 @@ private def readLabel (label : Option (BooleDDM.Label SourceRange)) : Option Str
 
 private def readGuard (scope : ReadScope) :
     BooleDDM.ExprOrNondet SourceRange → Except AdapterError (Option Expr)
-  | .condDet _ expr => some <$> readExpr scope expr
+  | .condDet _ expr => some <$> readSyntax scope expr
   | .condNondet _ => pure none
 
 private def readMeasure (scope : ReadScope) :
     Option (BooleDDM.Measure SourceRange) → Except AdapterError (Option Expr)
   | none => pure none
-  | some (.measure_mk _ expr) => some <$> readExpr scope expr
+  | some (.measure_mk _ expr) => some <$> readSyntax scope expr
 
 private def readInvariants (scope : ReadScope) :
     BooleDDM.Invariants SourceRange → Except AdapterError (List Invariant)
   | .nilInvariants _ => pure []
   | .consInvariants range label expr rest => do
-    return ⟨readLabel label.val, ← readExpr scope expr, range⟩ :: (← readInvariants scope rest)
+    return ⟨readLabel label.val, ← readSyntax scope expr, range⟩ :: (← readInvariants scope rest)
 
 private def readAttributeKey :
     BooleDDM.MetadataAnnKey SourceRange → Option String × String
@@ -175,7 +466,7 @@ private def readAttribute (scope : ReadScope) :
     let (qualifier, name) := readAttributeKey key
     let value ← match value with
       | .mdAnnValStr _ s => pure (.text s.val)
-      | .mdAnnValExpr _ e => AttributeValue.expression <$> readExpr scope e
+      | .mdAnnValExpr _ e => AttributeValue.expression <$> readSyntax scope e
     return ⟨qualifier, name, some value, range⟩
 
 private def readSource (scope : ReadScope) (range : SourceRange)
@@ -186,70 +477,45 @@ private def readSource (scope : ReadScope) (range : SourceRange)
     | some (.mdAnn _ entries) => entries.val.toList.mapM (readAttribute scope)
   return ⟨range, attributes⟩
 
-private def readBinding (binding : BooleDDM.Bind SourceRange) : Except AdapterError VarDecl :=
-  match binding with
-  | .bind_mk range name types type => do
-    if types.val.isSome then throw ⟨range, "Polymorphic variable bindings are unsupported"⟩
-    return ⟨name.val, ← readSort range type⟩
-
-private def readMonoBinding : BooleDDM.MonoBind SourceRange → Except AdapterError VarDecl
-  | .mono_bind_mk range name type => do return ⟨name.val, ← readSort range type⟩
-
-private def readLocalBinding (scope : ReadScope) (range : SourceRange) (binding : VarDecl) :
-    Except AdapterError VarDecl :=
-  if scope.locals.contains binding.name then
-    .error ⟨range, s!"Duplicate local name '{binding.name}'"⟩
-  else .ok binding
-
-private def readDeclList (range : SourceRange) (scope : ReadScope) :
-    BooleDDM.DeclList SourceRange → Except AdapterError (List VarDecl × ReadScope)
-  | .declAtom _ source => do
-    let binding ← readLocalBinding scope range (← readBinding source)
-    return ([binding], { scope with locals := binding.name :: scope.locals })
-  | .declPush _ rest source => do
-    let (bindings, scope) ← readDeclList range scope rest
-    let binding ← readLocalBinding scope range (← readBinding source)
-    return (bindings ++ [binding], { scope with locals := binding.name :: scope.locals })
-
 private def readCallArg (scope : ReadScope) :
     BooleDDM.CallArg SourceRange → Except AdapterError Expr
-  | .callArgExpr _ expr => readExpr scope expr
+  | .callArgExpr _ expr => readSyntax scope expr
   | .callArgOut range _ | .callArgInout range _ =>
     .error ⟨range, "Use Boole returns and modifies for call outputs"⟩
 
 mutual
 
-def readStatement (scope : ReadScope) (stmt : BooleDDM.Statement SourceRange) :
+private def readStatementSyntax (scope : ReadScope) (stmt : BooleDDM.Statement SourceRange) :
     Except AdapterError Statement := do
   match stmt with
   | .varStatement range ann (.declAtom _ binding) =>
-    return .declare (← readLocalBinding scope range (← readBinding binding))
+    return .declare (← readLocalBinding scope range (← readBinding scope binding))
       (← readSource scope range ann.val)
   | .initStatement range ann type name rhs =>
-    let binding ← readLocalBinding scope range ⟨name.val, ← readSort range type⟩
-    return .initialize binding (← readExpr scope rhs) (← readSource scope range ann.val)
+    let binding ← readLocalBinding scope range ⟨name.val, ← readType scope type⟩
+    return .initialize binding (← readSyntax scope rhs) (← readSource scope range ann.val)
   | .assign range ann _ (.lhsIdent _ name) rhs =>
-    return .assign (← readTarget scope range name.val) (← readExpr scope rhs)
+    return .assign (← readTarget scope range name.val) (← readSyntax scope rhs)
       (← readSource scope range ann.val)
   | .assert range ann label expr =>
-    return .assert (← readExpr scope expr) (readLabel label.val) (← readSource scope range ann.val)
+    return .assert (← readSyntax scope expr) (readLabel label.val) (← readSource scope range ann.val)
   | .assume range ann label expr =>
-    return .assume (← readExpr scope expr) (readLabel label.val) (← readSource scope range ann.val)
+    return .assume (← readSyntax scope expr) (readLabel label.val) (← readSource scope range ann.val)
   | .cover range ann label expr =>
-    return .cover (← readExpr scope expr) (readLabel label.val) (← readSource scope range ann.val)
+    return .cover (← readSyntax scope expr) (readLabel label.val) (← readSource scope range ann.val)
   | .if_statement range ann guard yes (.else1 _ no) =>
-    return .branch (← readGuard scope guard) (← readBlock scope yes) (← readBlock scope no)
+    return .branch (← readGuard scope guard) (← readBlockSyntax scope yes) (← readBlockSyntax scope no)
       (← readSource scope range ann.val)
   | .if_statement range ann guard yes (.else0 _) =>
-    return .branch (← readGuard scope guard) (← readBlock scope yes) []
+    return .branch (← readGuard scope guard) (← readBlockSyntax scope yes) []
       (← readSource scope range ann.val)
   | .while_statement range ann guard measure invariants body =>
     let spec := ⟨← readInvariants scope invariants, ← readMeasure scope measure.val⟩
-    return .loop (← readGuard scope guard) (← readBlock scope body) spec (← readSource scope range ann.val)
+    return .loop (← readGuard scope guard) (← readBlockSyntax scope body) spec (← readSource scope range ann.val)
   | .block_statement range ann label body =>
-    return .block (← readBlock scope body) label.val (← readSource scope range ann.val)
+    return .block (← readBlockSyntax scope body) label.val (← readSource scope range ann.val)
   | .boole_call_statement range outputs callee inputs =>
-    return .call callee.val (← inputs.val.toList.mapM (readExpr scope))
+    return .call callee.val (← inputs.val.toList.mapM (readSyntax scope))
       (← outputs.val.toList.mapM (fun name => readTarget scope name.ann name.val))
       (← readSource scope range)
   | .call_statement range ann callee inputs =>
@@ -258,8 +524,8 @@ def readStatement (scope : ReadScope) (stmt : BooleDDM.Statement SourceRange) :
   | .havoc_statement range ann name =>
     return .havoc (← readTarget scope range name.val) (← readSource scope range ann.val)
   | .choose_assign range lhs witness predicate =>
-    let witness ← readMonoBinding witness
-    let predicate ← readExpr { scope with locals := witness.name :: scope.locals } predicate
+    let witness ← readMonoBinding scope witness
+    let predicate ← readSyntax { scope with locals := witness :: scope.locals } predicate
     return .choose (← readTarget scope range lhs.val) witness predicate (← readSource scope range)
   | .exit_statement range ann label =>
     return .exit label.val (← readSource scope range ann.val)
@@ -270,27 +536,27 @@ decreasing_by
   all_goals omega
 
 /-- Declarations extend the remainder of a block, in source order. -/
-def readStatements (scope : ReadScope) (stmts : List (BooleDDM.Statement SourceRange)) :
+private def readStatementsSyntax (scope : ReadScope) (stmts : List (BooleDDM.Statement SourceRange)) :
     Except AdapterError (List Statement) := do
   match stmts with
   | [] => return []
   | .varStatement range ann (decls@(.declPush ..)) :: rest =>
     let (bindings, nextScope) ← readDeclList range scope decls
     let source ← readSource scope range ann.val
-    return bindings.map (fun binding => .declare binding source) ++ (← readStatements nextScope rest)
+    return bindings.map (fun binding => .declare binding source) ++ (← readStatementsSyntax nextScope rest)
   | stmt :: rest =>
-    let statement ← readStatement scope stmt
+    let statement ← readStatementSyntax scope stmt
     let nextScope := match statement with
       | .declare binding _ | .initialize binding _ _ =>
-        { scope with locals := binding.name :: scope.locals }
+        { scope with locals := binding :: scope.locals }
       | _ => scope
-    return statement :: (← readStatements nextScope rest)
+    return statement :: (← readStatementsSyntax nextScope rest)
 termination_by sizeOf stmts
 
-def readBlock (scope : ReadScope) (block : BooleDDM.Block SourceRange) :
+private def readBlockSyntax (scope : ReadScope) (block : BooleDDM.Block SourceRange) :
     Except AdapterError (List Statement) :=
   match block with
-  | .block _ statements => readStatements scope statements.val.toList
+  | .block _ statements => readStatementsSyntax scope statements.val.toList
 termination_by sizeOf block
 decreasing_by
   simp_wf
@@ -302,17 +568,17 @@ decreasing_by
 
 end
 
-private def readParameter : BooleDDM.Binding SourceRange → Except AdapterError VarDecl
-  | .mkBinding range name (.expr ty) => do return ⟨name.val, ← readSort range ty⟩
+private def readParameter (scope : ReadScope) : BooleDDM.Binding SourceRange → Except AdapterError Binding
+  | .mkBinding _ name (.expr ty) => do return ⟨name.val, ← readType scope ty⟩
   | binding => .error ⟨binding.toAst.ann, "Unsupported Boole input parameter"⟩
 
-private def readParameters : BooleDDM.Bindings SourceRange → Except AdapterError (List VarDecl)
-  | .mkBindings _ bindings => bindings.val.toList.mapM readParameter
+private def readParameters (scope : ReadScope) : BooleDDM.Bindings SourceRange → Except AdapterError (List Binding)
+  | .mkBindings _ bindings => bindings.val.toList.mapM (readParameter scope)
 
-private def readOutputDeclarations : BooleDDM.MonoDeclList SourceRange → Except AdapterError (List VarDecl)
-  | .monoDeclAtom _ binding => do return [← readMonoBinding binding]
+private def readOutputDeclarations (scope : ReadScope) : BooleDDM.MonoDeclList SourceRange → Except AdapterError (List Binding)
+  | .monoDeclAtom _ binding => do return [← readMonoBinding scope binding]
   | .monoDeclPush _ rest binding => do
-    return (← readOutputDeclarations rest) ++ [← readMonoBinding binding]
+    return (← readOutputDeclarations scope rest) ++ [← readMonoBinding scope binding]
 
 private def readTypeParams : BooleDDM.TypeArgs SourceRange → List String
   | .type_args _ args => args.val.toList.map fun | .type_var _ name => name.val
@@ -320,9 +586,9 @@ private def readTypeParams : BooleDDM.TypeArgs SourceRange → List String
 private def readSpecClause (scope : ReadScope) :
     BooleDDM.SpecElt SourceRange → Except AdapterError SpecClause
   | .requires_spec range label free expr => do
-    return .requires (← readExpr scope expr) (readLabel label.val) free.val.isSome range
+    return .requires (← readSyntax scope expr) (readLabel label.val) free.val.isSome range
   | .ensures_spec range label free expr => do
-    return .ensures (← readExpr scope expr) (readLabel label.val) free.val.isSome range
+    return .ensures (← readSyntax scope expr) (readLabel label.val) free.val.isSome range
   | .modifies_spec range globals =>
     pure (.modifies (globals.val.toList.map (·.val)) range)
 
@@ -337,46 +603,20 @@ private def readProcedure (scope : ReadScope) (source : SourceInfo) (name : Stri
     (measure : Option (BooleDDM.Measure SourceRange)) (specs : Option (BooleDDM.Spec SourceRange))
     (body : Option (BooleDDM.Block SourceRange)) (opaqueBody : Bool) :
     Except AdapterError Procedure := do
-  let inputs ← readParameters params
-  let outputs ← returns.elim (pure []) readOutputDeclarations
-  let locals := ((inputs ++ outputs).map VarDecl.name).reverse
+  let typeParams := (types.map readTypeParams).getD []
+  let scope := { scope with typeParams }
+  let inputs ← readParameters scope params
+  let outputs ← returns.elim (pure []) (readOutputDeclarations scope)
+  let locals := ((inputs ++ outputs).map Binding.name).reverse
   if locals.eraseDups != locals then
     throw ⟨source.range, "Duplicate input or output name"⟩
-  let scope := { scope with locals }
+  let scope := { scope with locals := (inputs ++ outputs).reverse }
   return {
     name, inputs, outputs, source, opaqueBody
-    body := ← body.mapM (readBlock scope)
+    body := ← body.mapM (readBlockSyntax scope)
     specs := ← readSpecification scope specs
     decreases := ← readMeasure scope measure
-    typeParams := (types.map readTypeParams).getD [] }
-
-private def readType (scope : ReadScope) (parameters : List String) (type : Boole.Type) :
-    Except AdapterError TypeExpr := do
-  match type with
-  | .bvar range index =>
-    let some name := parameters.reverse[index]? | throw ⟨range, "Unknown type parameter"⟩
-    return .parameter name
-  | .tvar _ name => return .parameter name
-  | .fvar range index args =>
-    let some (name, _) := scope.names.vars[index]? | throw ⟨range, "Unknown type constructor"⟩
-    let arguments ← args.toList.attach.mapM fun ⟨arg, present⟩ =>
-      have _smaller := Array.sizeOf_lt_of_mem (Array.mem_toList_iff.mp present)
-      readType scope parameters arg
-    return .named name arguments.reverse
-  | .arrow _ domain codomain =>
-    return .arrow (← readType scope parameters domain) (← readType scope parameters codomain)
-  | .Map _ value key =>
-    return .named "Map" [← readType scope parameters key, ← readType scope parameters value]
-  | .Sequence _ element => return .named "Sequence" [← readType scope parameters element]
-  | .Set _ element => return .named "Set" [← readType scope parameters element]
-  | .pair _ second first =>
-    return .named "pair" [← readType scope parameters first, ← readType scope parameters second]
-  | .option _ element => return .named "option" [← readType scope parameters element]
-  | other => return .builtin (← readSort other.toAst.ann other)
-termination_by sizeOf type
-decreasing_by
-  all_goals simp_wf
-  all_goals omega
+    typeParams }
 
 private def parameterName : BooleDDM.Binding SourceRange → String
   | .mkBinding _ name _ | .outBinding _ name _ | .inoutBinding _ name _ | .casesBinding _ name _ => name.val
@@ -386,21 +626,21 @@ private def parameterList : BooleDDM.Bindings SourceRange → List (BooleDDM.Bin
 
 private def readTypedParameter (scope : ReadScope) (types : List String) :
     BooleDDM.Binding SourceRange → Except AdapterError Parameter
-  | .mkBinding _ name (.expr type) => do return ⟨name.val, ← readType scope types type, false⟩
-  | .casesBinding _ name (.expr type) => do return ⟨name.val, ← readType scope types type, true⟩
+  | .mkBinding _ name (.expr type) => do return ⟨name.val, ← readType { scope with typeParams := types } type, false⟩
+  | .casesBinding _ name (.expr type) => do return ⟨name.val, ← readType { scope with typeParams := types } type, true⟩
   | parameter => .error ⟨parameter.toAst.ann, "Unsupported parameter mode or kind"⟩
 
 private def readParameterDecls (scope : ReadScope) (types : List String) :
     BooleDDM.DeclList SourceRange → Except AdapterError (List Parameter)
   | .declAtom _ (.bind_mk range name typeParams type) => do
     if typeParams.val.isSome then throw ⟨range, "Unsupported polymorphic term binding"⟩
-    return [⟨name.val, ← readType scope types type, false⟩]
+    return [⟨name.val, ← readType { scope with typeParams := types } type, false⟩]
   | .declPush _ rest (.bind_mk range name typeParams type) => do
     if typeParams.val.isSome then throw ⟨range, "Unsupported polymorphic term binding"⟩
-    return (← readParameterDecls scope types rest) ++ [⟨name.val, ← readType scope types type, false⟩]
+    return (← readParameterDecls scope types rest) ++ [⟨name.val, ← readType { scope with typeParams := types } type, false⟩]
 
 private def ReadScope.withParameters (scope : ReadScope) (parameters : List Parameter) : ReadScope :=
-  { scope with locals := (parameters.map Parameter.name).reverse ++ scope.locals }
+  { scope with locals := (parameters.map fun p => Binding.mk p.name p.type).reverse ++ scope.locals }
 
 private def readFunctionSignature (scope : ReadScope) (source : SourceInfo) (name : String)
     (types : Option (BooleDDM.TypeArgs SourceRange)) (bindings : BooleDDM.Bindings SourceRange)
@@ -409,33 +649,23 @@ private def readFunctionSignature (scope : ReadScope) (source : SourceInfo) (nam
   return {
     name, source, typeParams
     parameters := ← (parameterList bindings).mapM (readTypedParameter scope typeParams)
-    result := ← readType scope typeParams result }
+    result := ← readType { scope with typeParams := typeParams } result }
 
 private def readFunctionDefinition (scope : ReadScope) (signature : Function)
     (specs : List (BooleDDM.SpecElt SourceRange)) (measure : Option (BooleDDM.Measure SourceRange))
     (body : Boole.Expr) (inlineBody : Bool) : Except AdapterError Function := do
-  let scope := scope.withParameters signature.parameters
+  let scope := { scope.withParameters signature.parameters with typeParams := signature.typeParams }
   return { signature with
     inlineBody
     specs := ← specs.mapM (readSpecClause scope)
     decreases := ← readMeasure scope measure
-    body := some (.expression (← readExpr scope body)) }
+    body := some (.expression (← readSyntax scope body)) }
 
 private def readRecursiveFunction (scope : ReadScope) :
     BooleDDM.RecFnDecl SourceRange → Except AdapterError Function
   | .recfn_decl range name types bindings result specs measure body => do
     let signature ← readFunctionSignature scope ⟨range, []⟩ name.val types.val bindings result
     readFunctionDefinition scope signature specs.val.toList measure.val body false
-
-private def readTrigger (scope : ReadScope) :
-    BooleDDM.TriggerGroup SourceRange → Except AdapterError (List Expr)
-  | .trigger _ expressions => expressions.val.toList.mapM (readExpr scope)
-
-private def readTriggers (scope : ReadScope) :
-    BooleDDM.Triggers SourceRange → Except AdapterError (List (List Expr))
-  | .triggersAtom _ group => do return [← readTrigger scope group]
-  | .triggersPush _ rest group => do
-    return (← readTriggers scope rest) ++ [← readTrigger scope group]
 
 private def readDeclLabel : Option (BooleDDM.DeclLabel SourceRange) → Option String :=
   Option.map fun | .declLabel _ name => name.val
@@ -445,11 +675,11 @@ private def readProposition (scope : ReadScope) (source : SourceInfo) (label : O
     (triggers : Option (BooleDDM.Triggers SourceRange)) (condition : Boole.Expr) :
     Except AdapterError Proposition := do
   let parameters ← params.elim (pure []) (readParameterDecls scope types)
-  let scope := scope.withParameters parameters
+  let scope := { scope.withParameters parameters with typeParams := types }
   return {
     source, label, typeParams := types, parameters
     triggers := ← triggers.elim (pure []) (readTriggers scope)
-    condition := ← readExpr scope condition }
+    condition := ← readSyntax scope condition }
 
 private def readDatatypeConstructor (scope : ReadScope) (types : List String) :
     BooleDDM.Constructor SourceRange → Except AdapterError DatatypeConstructor
@@ -476,7 +706,7 @@ private def readDatatype (scope : ReadScope) :
 private def readCommand (scope : ReadScope) (command : BooleDDM.Command SourceRange) :
     Except AdapterError Command := do
   match command with
-  | .command_var range binding => return .global (← readBinding binding) range
+  | .command_var range binding => return .global (← readBinding scope binding) range
   | .boole_procedure range name types inputs outputs decreases specs body =>
     return .procedure (← readProcedure scope (← readSource scope range) name.val types.val
       inputs outputs.val decreases.val specs.val body.val false)
@@ -484,9 +714,9 @@ private def readCommand (scope : ReadScope) (command : BooleDDM.Command SourceRa
     return .procedure (← readProcedure scope (← readSource scope range ann.val) name.val types.val
       inputs none none specs.val body.val opaqueMark.val.isSome)
   | .command_constdecl range ann name type =>
-    return .constant name.val (← readType scope [] type) none false (← readSource scope range ann.val)
+    return .constant name.val (← readType scope type) none false (← readSource scope range ann.val)
   | .command_constdef range ann name type value inlineMark =>
-    return .constant name.val (← readType scope [] type) (some (← readExpr scope value))
+    return .constant name.val (← readType scope type) (some (← readSyntax scope value))
       inlineMark.val.isSome (← readSource scope range ann.val)
   | .command_fndecl range ann name types bindings result =>
     return .function (← readFunctionSignature scope (← readSource scope range ann.val)
@@ -498,8 +728,9 @@ private def readCommand (scope : ReadScope) (command : BooleDDM.Command SourceRa
   | .command_choosefndef range name types bindings result witness predicate =>
     let signature ← readFunctionSignature scope (← readSource scope range) name.val types.val bindings result
     let .mono_bind_mk _ name type := witness
-    let witness : Parameter := ⟨name.val, ← readType scope signature.typeParams type, false⟩
-    let predicate ← readExpr (scope.withParameters (signature.parameters ++ [witness])) predicate
+    let witness : Parameter := ⟨name.val, ← readType { scope with typeParams := signature.typeParams } type, false⟩
+    let predicate ← readSyntax { scope.withParameters (signature.parameters ++ [witness]) with
+      typeParams := signature.typeParams } predicate
     return .function { signature with body := some (.choice witness predicate) }
   | .command_recfndefs range ann declarations =>
     let (functions, _) ← declarations.val.toList.foldlM (init := ([], scope))
@@ -514,7 +745,7 @@ private def readCommand (scope : ReadScope) (command : BooleDDM.Command SourceRa
   | .command_typesynonym range ann name parameters types rhs =>
     let parameters := readTypeParameterNames parameters.val
     let typeParams := (types.val.map readTypeParams).getD []
-    return .typeAlias name.val parameters typeParams (← readType scope parameters rhs)
+    return .typeAlias name.val parameters typeParams (← readType { scope with typeParams := parameters } rhs)
       (← readSource scope range ann.val)
   | .command_datatypes range ann types =>
     return .datatypes (← types.val.toList.mapM (readDatatype scope)) (← readSource scope range ann.val)
@@ -535,18 +766,38 @@ private def readCommand (scope : ReadScope) (command : BooleDDM.Command SourceRa
     return .lemma (← readProposition scope (← readSource scope range ann.val)
       (readDeclLabel label.val) (readTypeParams types) none none condition)
   | .command_distinct range ann label expressions =>
-    return .distinct (← expressions.val.toList.mapM (readExpr scope)) (readLabel label.val)
+    return .distinct (← expressions.val.toList.mapM (readSyntax scope)) (readLabel label.val)
       (← readSource scope range ann.val)
-  | .command_block range body => return .block (← readBlock scope body) range
+  | .command_block range body => return .block (← readBlockSyntax scope body) range
   | .command_cfg_procedure range .. => throw ⟨range, "CFG procedures are unsupported in Boole"⟩
 
 /-- Resolve all bodies against the global names of this program. -/
 def readProgram (program : Boole.Program) (names : GlobalContext) : Except AdapterError Program := do
   let .prog range commands := program
   let commands := commands.val.toList
-  let globals := commands.filterMap fun
-    | .command_var _ (.bind_mk _ name _ _) => some name.val
-    | _ => none
-  return ⟨← commands.mapM (readCommand { names, globals }), range⟩
+  let globals ← commands.filterMapM fun
+    | .command_var _ binding => some <$> readBinding { names } binding
+    | _ => pure none
+  let syntaxTree : Program := ⟨← commands.mapM (readCommand { names, globals }), range⟩
+  syntaxTree.resolveNames
+
+private def ReadScope.exprScope (scope : ReadScope) : ExprScope :=
+  { locals := scope.locals, globals := scope.globals, commands := scope.commands }
+
+/-- Standalone adaptation uses the same annotation pass as a whole program. -/
+def readExpr (scope : ReadScope) (e : Boole.Expr) : Except AdapterError Expr := do
+  resolveExpr scope.exprScope (← readSyntax scope e)
+
+def readStatement (scope : ReadScope) (stmt : BooleDDM.Statement SourceRange) :
+    Except AdapterError Statement := do
+  resolveStatement scope.exprScope (← readStatementSyntax scope stmt)
+
+def readStatements (scope : ReadScope) (stmts : List (BooleDDM.Statement SourceRange)) :
+    Except AdapterError (List Statement) := do
+  resolveBlock scope.exprScope (← readStatementsSyntax scope stmts)
+
+def readBlock (scope : ReadScope) (b : BooleDDM.Block SourceRange) :
+    Except AdapterError (List Statement) := do
+  resolveBlock scope.exprScope (← readBlockSyntax scope b)
 
 end Strata.Boole.AST
