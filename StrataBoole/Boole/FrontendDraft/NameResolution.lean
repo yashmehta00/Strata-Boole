@@ -21,12 +21,6 @@ structure ResolutionError where
   message : String
   deriving Repr
 
-/-- Nearest local first. Globals and symbols are looked up by declaration name. -/
-structure ExprScope where
-  locals : List Binding := []
-  globals : List Binding := []
-  commands : List Command := []
-
 abbrev Check := Except ResolutionError
 
 private def ExprScope.push (s : ExprScope) (bs : List Binding) : ExprScope :=

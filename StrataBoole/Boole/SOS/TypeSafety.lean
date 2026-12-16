@@ -51,7 +51,7 @@ def ExpressionTypeSoundnessStatement : Prop :=
   ∀ {program : Program} {locals state procedure expr sort value},
     ProgramWellFormed program →
     StateTyped program locals state procedure →
-    ExprTyped locals program.globals expr sort program.commands →
+    ExprTyped (program.exprScope locals) expr sort →
     EvalExpr state expr value (ExecutionContext.ofProgram program).functions →
     interpretType sort = some value.sort
 
@@ -61,7 +61,7 @@ def ExpressionErrorStatement (program : Program) (expr : Expr) : Prop :=
   ∀ {locals state procedure sort reason},
     ProgramWellFormed program →
     StateTyped program locals state procedure →
-    ExprTyped locals program.globals expr sort program.commands →
+    ExprTyped (program.exprScope locals) expr sort →
     EvalExprError state expr reason (ExecutionContext.ofProgram program).functions →
     reason = .divisionByZero ∨ reason = .emptyOption ∨ ∃ name, reason = .functionPrecondition name
 

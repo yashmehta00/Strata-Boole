@@ -51,20 +51,6 @@ def State.update (state : State) (reference : Variable) (value : Value) : State 
   | .global name => { state with globals := state.globals.update name value }
   | .local name => { state with locals := state.locals.update name value }
 
-inductive RuntimeError where
-  | undefinedVariable (reference : Variable)
-  | duplicateLocal (name : String)
-  | wrongType
-  | divisionByZero
-  | emptyOption
-  | nonExhaustiveMatch
-  | unsupportedExpression
-  | unsupportedType (type : AST.TypeExpr)
-  | invalidCall (procedure : String)
-  | functionPrecondition (function : String)
-  deriving Repr
-
-
 /-- Append a local with its current value. -/
 def State.declare (state : State) (name : String) (value : Value) : State :=
   { state with locals := state.locals ++ [(name, value)] }

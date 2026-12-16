@@ -122,23 +122,23 @@ private def flagBlock : Statement := .block [.initialize ⟨"p", .bool⟩ flag, 
   | .ok (.binary .mapGet m _ i) => m.type? == some (.map .int .bool) && i.type? == some .bool
   | _ => false
 
-example : ¬ ExprTyped [] [] (.literal (.int 1) { type? := some .bool }) .int := by
+example : ¬ ExprTyped {} (.literal (.int 1) { type? := some .bool }) .int := by
   simp [ExprTyped, Expr.type?, Expr.info]
 
-example : ExprTyped [⟨"m", .map .int .bool⟩] []
+example : ExprTyped { locals := [⟨"m", .map .int .bool⟩] }
     (.ternary .mapSet table idx flag) (.map .int .bool) := by
   simp [ExprTyped, Expr.type?, Expr.info, table, idx, flag, ternaryResult, literalSort]
   decide
 
-example : ¬ ExprTyped [⟨"m", .map .int .bool⟩] []
+example : ¬ ExprTyped { locals := [⟨"m", .map .int .bool⟩] }
     (.binary .mapGet table flag) .bool := by
   simp [ExprTyped, Expr.type?, Expr.info, table, flag, binaryResult, literalSort]
   decide
 
-example : ExprTyped [] [] (.seqLiteral .int []) (.sequence .int) := by
+example : ExprTyped {} (.seqLiteral .int []) (.sequence .int) := by
   simp [ExprTyped, Expr.type?, Expr.info, ExprsTyped]
 
-example : ¬ ExprTyped [] [] (.seqLiteral .int [idx, flag]) (.sequence .int) := by
+example : ¬ ExprTyped {} (.seqLiteral .int [idx, flag]) (.sequence .int) := by
   simp [ExprTyped, Expr.type?, Expr.info, ExprsTyped, idx, flag, literalSort]
 
 -- Empty spellings share a literal node. A generic type parameter stays in scope.
@@ -183,20 +183,20 @@ procedure inspect() {
         (.variable (.local "x") _) _) _] => decide (inner.range = outer.range)
   | _ => false
 
-example : ExprTyped [] []
+example : ExprTyped {}
     (.unary .snd (.binary .pair idx flag)) .bool := by
   simp [ExprTyped, Expr.type?, Expr.info, unaryResult, binaryResult, idx, flag, literalSort]
 
-example : ¬ ExprTyped [] [] (.binary .pair flag idx) (.pair .int .bool) := by
+example : ¬ ExprTyped {} (.binary .pair flag idx) (.pair .int .bool) := by
   simp [ExprTyped, Expr.type?, Expr.info, binaryResult, idx, flag, literalSort]
 
-example : ExprTyped [] [] (.unary .not (.unary .isSome (.optionNone .int))) .bool := by
+example : ExprTyped {} (.unary .not (.unary .isSome (.optionNone .int))) .bool := by
   simp [ExprTyped, Expr.type?, Expr.info, unaryResult]
 
-example : ExprTyped [] [] (.unary .optionGet (.unary .optionSome idx)) .int := by
+example : ExprTyped {} (.unary .optionGet (.unary .optionSome idx)) .int := by
   simp [ExprTyped, Expr.type?, Expr.info, unaryResult, idx, literalSort]
 
-example : ¬ ExprTyped [] [] (.binary .getOrElse (.optionNone .int) flag) .int := by
+example : ¬ ExprTyped {} (.binary .getOrElse (.optionNone .int) flag) .int := by
   simp [ExprTyped, Expr.type?, Expr.info, binaryResult, flag, literalSort]
   decide
 
@@ -255,40 +255,40 @@ private def xRef : Expr := .variable (.local "x")
 
 -- The outer integer is visible in the initializer. The inner Boolean shadows
 -- it only in the body, where using it as an integer must fail.
-example : ExprTyped [⟨"x", .int⟩] []
+example : ExprTyped { locals := [⟨"x", .int⟩] }
     (.let_in ⟨"x", .bool⟩ (.binary .eq xRef idx) xRef) .bool := by
   simp [ExprTyped, Expr.type?, Expr.info, bindLocals, xRef, idx, binaryResult, literalSort]
   decide
 
-example : ¬ ExprTyped [⟨"x", .int⟩] []
+example : ¬ ExprTyped { locals := [⟨"x", .int⟩] }
     (.let_in ⟨"x", .bool⟩ flag (.binary .eq xRef idx)) .bool := by
   simp [ExprTyped, Expr.type?, Expr.info, bindLocals, xRef, flag, idx, binaryResult, literalSort]
   decide
 
-example : ¬ ExprTyped [] [] (.let_in ⟨"x", .bool⟩ xRef flag) .bool := by
+example : ¬ ExprTyped {} (.let_in ⟨"x", .bool⟩ xRef flag) .bool := by
   simp [ExprTyped, Expr.type?, Expr.info, xRef]
 
-example : ¬ ExprTyped [] [] (.let_in ⟨"x", .int⟩ idx idx) .int := by
+example : ¬ ExprTyped {} (.let_in ⟨"x", .int⟩ idx idx) .int := by
   simp [ExprTyped, Expr.type?, Expr.info]
 
-example : ExprTyped [] []
+example : ExprTyped {}
     (Expr.quant.forall [⟨"x", .bool⟩] [[xRef, idx]] xRef) .bool := by
   simp [ExprTyped, Expr.type?, Expr.info, bindLocals, TriggerTyped, TriggersTyped, xRef, idx, literalSort]
 
-example : ¬ ExprTyped [] []
+example : ¬ ExprTyped {}
     (Expr.quant.exists [⟨"y", .bool⟩] [[xRef]] flag) .bool := by
   simp [ExprTyped, Expr.type?, Expr.info, bindLocals, TriggerTyped, TriggersTyped, xRef]
 
 private def firstArg : Expr := .lambda [⟨"x", .int⟩, ⟨"b", .bool⟩] xRef
 
-example : ExprTyped [] [] firstArg (.arrow .int (.arrow .bool .int)) := by
+example : ExprTyped {} firstArg (.arrow .int (.arrow .bool .int)) := by
   simp [ExprTyped, Expr.type?, Expr.info, firstArg, bindLocals, xRef]
 
-example : ExprTyped [] [] (.apply (.apply firstArg idx) flag) .int := by
+example : ExprTyped {} (.apply (.apply firstArg idx) flag) .int := by
   refine ⟨Or.inl rfl, .bool, ⟨Or.inl rfl, .int, ?_, Or.inl rfl, rfl⟩, Or.inl rfl, rfl⟩
   simp [ExprTyped, Expr.type?, Expr.info, firstArg, bindLocals, xRef]
 
-example : ¬ ExprTyped [] [] (.apply firstArg flag) (.arrow .bool .int) := by
+example : ¬ ExprTyped {} (.apply firstArg flag) (.arrow .bool .int) := by
   simp [ExprTyped, Expr.type?, Expr.info, firstArg, bindLocals, xRef, flag, literalSort]
 
 private def matching :=
@@ -331,7 +331,7 @@ private def extractX (e : Expr) : Expr :=
 #guard !(resolveExpr {} (.pattern_match nested
     [(.some (.pair (.bind ⟨"x", .int⟩) .wildcard), .ident "x"), (.none, .ident "x")])).isOk
 
-example : ExprTyped [] [] (extractX nested) .int := by
+example : ExprTyped {} (extractX nested) .int := by
   refine ⟨Or.inl rfl, by simp, .option (.pair .int .bool), ?_, ?_, ?_⟩
   · simp [ExprTyped, Expr.type?, Expr.info, nested, unaryResult, binaryResult, idx, flag, literalSort]
   · simp [Exhaustive, irrefutable]
@@ -353,12 +353,12 @@ example : SOS.EvalExpr {}
         .conditional (.variable (.local "b")) (.variable (.local "a")) (.literal (.int 2))),
        (.none, .literal (.int 0))]) (.int 1) := rfl
 
-example : ¬ ArmsTyped [] []
-    [(.pair (.bind ⟨"x", .int⟩) (.bind ⟨"x", .int⟩), idx)] (.pair .int .int) .int [] [] := by
+example : ¬ ArmsTyped {}
+    [(.pair (.bind ⟨"x", .int⟩) (.bind ⟨"x", .int⟩), idx)] (.pair .int .int) .int := by
   simp [ArmsTyped, Pattern.bindings]
 
-example : ¬ ArmsTyped [] []
-    [(.some (.bind ⟨"x", .int⟩), xRef), (.none, xRef)] (.option .int) .int [] [] := by
+example : ¬ ArmsTyped {}
+    [(.some (.bind ⟨"x", .int⟩), xRef), (.none, xRef)] (.option .int) .int := by
   simp [ArmsTyped, Pattern.bindings, xRef, ExprTyped, Expr.type?, Expr.info, bindLocals]
 
 -- A failed nested match must not leak bindings into the next arm.

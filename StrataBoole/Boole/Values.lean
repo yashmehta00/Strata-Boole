@@ -39,6 +39,21 @@ instance : LawfulBEq ValueType where
   eq_of_beq := by intro a b h; exact of_decide_eq_true h
   rfl := by intro a; exact decide_eq_true rfl
 
+inductive RuntimeError where
+  | undefinedVariable (reference : Variable)
+  | duplicateLocal (name : String)
+  | wrongType
+  | divisionByZero
+  | emptyOption
+  | undefinedQuantifier
+  | indexOutOfBounds
+  | nonExhaustiveMatch
+  | unsupportedExpression
+  | unsupportedType (type : AST.TypeExpr)
+  | invalidCall (procedure : String)
+  | functionPrecondition (function : String)
+  deriving Repr
+
 /-- The Lean type of mathematical values denoted by each Boole type. -/
 @[expose, reducible] def ValueType.Carrier : ValueType → Type
   | .bool => Bool
@@ -48,7 +63,8 @@ instance : LawfulBEq ValueType where
   | .string => String
   | .regex => String → Prop
   | .bitvec width => BitVec width
-  | .arrow domain range => domain.Carrier → range.Carrier
+  -- Applying a closure can fail even when constructing it succeeded.
+  | .arrow domain range => domain.Carrier → Except RuntimeError range.Carrier
   | .map key value => key.Carrier → value.Carrier
   | .sequence element => List element.Carrier
   | .set element => element.Carrier → Prop
@@ -89,6 +105,54 @@ structure VarDecl where
   | .pair a b => .pair a.toTypeExpr b.toTypeExpr
   | .option t => .option t.toTypeExpr
 
+open Strata.Boole.AST (TypeExpr)
+
+/-- Only types with a known carrier can be used for execution. A named type or
+parameter needs an interpretation even when nested under a collection or arrow. -/
+@[expose] def interpretType : TypeExpr → Option ValueType
+  | .bool => some .bool | .int => some .int | .nat => some .nat
+  | .real => some .real | .string => some .string | .regex => some .regex
+  | .bitvec w => some (.bitvec w)
+  | .map k v => ValueType.map <$> interpretType k <*> interpretType v
+  | .sequence t => ValueType.sequence <$> interpretType t
+  | .set t => ValueType.set <$> interpretType t
+  | .arrow a b => ValueType.arrow <$> interpretType a <*> interpretType b
+  | .pair a b => ValueType.pair <$> interpretType a <*> interpretType b
+  | .option t => ValueType.option <$> interpretType t
+  | .named .. | .parameter _ => none
+termination_by structural t => t
+
+@[simp] theorem interpretType_toTypeExpr (t : ValueType) :
+    interpretType t.toTypeExpr = some t := by
+  induction t <;> simp_all [ValueType.toTypeExpr, interpretType]
+
+/-- Conversely, every successful interpretation recovers the original source type. -/
+theorem toTypeExpr_of_interpretType {type : TypeExpr} {t : ValueType}
+    (ok : interpretType type = some t) : t.toTypeExpr = type := by
+  induction type using interpretType.induct generalizing t <;>
+    simp [interpretType, Option.map_eq_some_iff] at ok
+  all_goals try (subst t; rfl)
+  all_goals first
+    | (rename_i a b ih jh
+       cases ha : interpretType a <;> cases hb : interpretType b <;>
+         simp [ha, hb, Seq.seq, Functor.map] at ok
+       subst t
+       simp [ValueType.toTypeExpr, ih ha, jh hb])
+    | (rename_i a ih
+       obtain ⟨_, h, rfl⟩ := ok
+       simp [ValueType.toTypeExpr, ih h])
+
+theorem ValueType.toTypeExpr_injective : Function.Injective ValueType.toTypeExpr := by
+  intro a b h
+  simpa using congrArg interpretType h
+
+/-- Operator signatures compare source types with `==`. For interpreted
+types this comparison is exact, including nested collection types. -/
+@[simp] theorem ValueType.toTypeExpr_beq (a b : ValueType) :
+    (a.toTypeExpr == b.toTypeExpr) = true ↔ a = b := by
+  induction a generalizing b <;> cases b <;>
+    simp_all [toTypeExpr, BEq.beq, TypeExpr.equal]
+
 /-- Forget the payload of a store entry when typing the state. -/
 def _root_.Strata.Boole.AST.Binding.ofEntry (entry : String × Value) : AST.Binding :=
   ⟨entry.1, entry.2.sort.toTypeExpr⟩
@@ -100,3 +164,21 @@ instance : Repr Value where
     | other => Std.Format.text s!"<value of {repr other.sort}>"
 
 end Strata.Boole.Semantics
+
+namespace Strata.Boole.AST
+open Strata.Boole.Semantics
+
+/-- Exact real literals share a cast with the Hoare compiler. Keeping the cast
+opaque to `cbv` lets reflection reduce syntax without unfolding Mathlib reals. -/
+@[cbv_opaque, expose] noncomputable def rationalReal (value : Rat) : _root_.Real := (value : _root_.Real)
+
+/-- Interpret a source literal as a runtime value. -/
+@[expose] noncomputable def Literal.toValue : Literal → Value
+  | .bool value => .bool value
+  | .int value => .int value
+  | .nat value => .nat value
+  | .real value => .real (rationalReal value)
+  | .string value => .string value
+  | .bitvec width value => .bitvec width value
+
+end Strata.Boole.AST

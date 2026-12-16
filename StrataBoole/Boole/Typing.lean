@@ -11,6 +11,22 @@ public import Batteries.Data.List.Basic
 a source typing rule before it has an executable interpretation. -/
 
 public section
+namespace Strata.Boole.AST
+
+/-- The static scope Γ shared by name resolution and expression typing.
+The last field restricts which globals may occur under `old` in a precondition. -/
+structure ExprScope where
+  locals : List Binding := []
+  globals : List Binding := []
+  commands : List Command := []
+  unavailableUnderOld : List String := []
+
+def Program.exprScope (p : Program) (locals : List Binding)
+    (unavailableUnderOld : List String := []) : ExprScope :=
+  { locals, globals := p.globals, commands := p.commands, unavailableUnderOld }
+
+end Strata.Boole.AST
+
 namespace Strata.Boole.Typing
 
 open Strata.Boole.AST
@@ -144,56 +160,55 @@ mutual
 
 /-- Named functions and lambdas have curried arrow types. Application checks
 one argument against the domain of the function expression. -/
-def ExprTyped (locals globals : List Binding) (expr : Expr) (sort : TypeExpr)
-    (commands : List Command := []) (unavailableUnderOld : List String := []) : Prop :=
+def ExprTyped (Γ : ExprScope) (expr : Expr) (sort : TypeExpr) : Prop :=
   (expr.type? = none ∨ expr.type? = some sort) ∧
   match expr with
   | .ident .. => False
   | .literal value _ => literalSort value = sort
   | .optionNone t _ => sort = .option t
-  | .variable (.local name) _ => ⟨name, sort⟩ ∈ locals
-  | .variable (.global name) _ => ⟨name, sort⟩ ∈ globals
+  | .variable (.local name) _ => ⟨name, sort⟩ ∈ Γ.locals
+  | .variable (.global name) _ => ⟨name, sort⟩ ∈ Γ.globals
   | Expr.quant.forall bindings triggers body _
   | Expr.quant.exists bindings triggers body _ =>
-    let inner := bindLocals locals bindings
+    let inner := { Γ with locals := bindLocals Γ.locals bindings }
     sort = .bool ∧ bindings ≠ [] ∧ (bindings.map Binding.name).Nodup ∧
-      TriggersTyped inner globals triggers commands unavailableUnderOld ∧
-      ExprTyped inner globals body .bool commands unavailableUnderOld
+      TriggersTyped inner triggers ∧
+      ExprTyped inner body .bool
   | .lambda parameters body _ =>
     parameters ≠ [] ∧ (parameters.map Binding.name).Nodup ∧
       ∃ result, sort = (parameters.map Binding.type).foldr TypeExpr.arrow result ∧
-        ExprTyped (bindLocals locals parameters) globals body result commands unavailableUnderOld
+        ExprTyped { Γ with locals := bindLocals Γ.locals parameters } body result
   | .pattern_match scrutinee arms _ =>
     arms ≠ [] ∧ ∃ input,
-      ExprTyped locals globals scrutinee input commands unavailableUnderOld ∧
-      Exhaustive commands input (arms.map Prod.fst) ∧
-      ArmsTyped locals globals arms input sort commands unavailableUnderOld
+      ExprTyped Γ scrutinee input ∧
+      Exhaustive Γ.commands input (arms.map Prod.fst) ∧
+      ArmsTyped Γ arms input sort
   | .let_in binding value body _ =>
-    sort = .bool ∧ ExprTyped locals globals value binding.type commands unavailableUnderOld ∧
-      ExprTyped (bindLocals locals [binding]) globals body .bool commands unavailableUnderOld
+    sort = .bool ∧ ExprTyped Γ value binding.type ∧
+      ExprTyped { Γ with locals := bindLocals Γ.locals [binding] } body .bool
   | .unary op operand _ =>
-    ∃ a, ExprTyped locals globals operand a commands unavailableUnderOld ∧
+    ∃ a, ExprTyped Γ operand a ∧
       unaryResult op a = some sort
   | .binary op left right _ =>
-    ∃ a, ExprTyped locals globals left a commands unavailableUnderOld ∧
-      ∃ b, ExprTyped locals globals right b commands unavailableUnderOld ∧
+    ∃ a, ExprTyped Γ left a ∧
+      ∃ b, ExprTyped Γ right b ∧
         binaryResult op a b = some sort
   | .ternary op x y z _ =>
-    ∃ a, ExprTyped locals globals x a commands unavailableUnderOld ∧
-      ∃ b, ExprTyped locals globals y b commands unavailableUnderOld ∧
-        ∃ c, ExprTyped locals globals z c commands unavailableUnderOld ∧
+    ∃ a, ExprTyped Γ x a ∧
+      ∃ b, ExprTyped Γ y b ∧
+        ∃ c, ExprTyped Γ z c ∧
           ternaryResult op a b c = some sort
   | .seqLiteral element values _ =>
-    sort = .sequence element ∧ ExprsTyped locals globals values element commands unavailableUnderOld
+    sort = .sequence element ∧ ExprsTyped Γ values element
   | .conditional guard yes no _ =>
-    ExprTyped locals globals guard .bool commands unavailableUnderOld ∧
-    ExprTyped locals globals yes sort commands unavailableUnderOld ∧
-    ExprTyped locals globals no sort commands unavailableUnderOld
+    ExprTyped Γ guard .bool ∧
+    ExprTyped Γ yes sort ∧
+    ExprTyped Γ no sort
   | .old operand _ =>
-    ExprTyped locals (globalsUnderOld Binding.name globals unavailableUnderOld)
-      operand sort commands unavailableUnderOld
+    let visible := globalsUnderOld Binding.name Γ.globals Γ.unavailableUnderOld
+    ExprTyped { Γ with globals := visible } operand sort
   | .symbol name _ =>
-    ∃ command ∈ commands, match command with
+    ∃ command ∈ Γ.commands, match command with
       | .function function => function.name = name ∧ function.typeParams = [] ∧
         (function.parameters.map Parameter.type).foldr TypeExpr.arrow function.result = sort
       | .datatypes group _ =>
@@ -204,43 +219,40 @@ def ExprTyped (locals globals : List Binding) (expr : Expr) (sort : TypeExpr)
         constant = name ∧ result = sort
       | _ => False
   | .apply function argument _ =>
-    ∃ input, ExprTyped locals globals function (.arrow input sort) commands unavailableUnderOld ∧
-      ExprTyped locals globals argument input commands unavailableUnderOld
+    ∃ input, ExprTyped Γ function (.arrow input sort) ∧
+      ExprTyped Γ argument input
 termination_by structural expr
 
-def ArmsTyped (locals globals : List Binding) (arms : List (Pattern × Expr))
-    (input result : TypeExpr) (commands : List Command) (unavailableUnderOld : List String) : Prop :=
+def ArmsTyped (Γ : ExprScope) (arms : List (Pattern × Expr))
+    (input result : TypeExpr) : Prop :=
   match arms with
   | [] => True
   | (p, body) :: rest =>
-    PatternTyped commands p input ∧ (p.bindings.map Binding.name).Nodup ∧
-    ExprTyped (bindLocals locals p.bindings) globals body result commands unavailableUnderOld ∧
-    ArmsTyped locals globals rest input result commands unavailableUnderOld
+    PatternTyped Γ.commands p input ∧ (p.bindings.map Binding.name).Nodup ∧
+    ExprTyped { Γ with locals := bindLocals Γ.locals p.bindings } body result ∧
+    ArmsTyped Γ rest input result
 termination_by structural arms
 
-def ExprsTyped (locals globals : List Binding) (values : List Expr) (element : TypeExpr)
-    (commands : List Command) (unavailableUnderOld : List String) : Prop :=
+def ExprsTyped (Γ : ExprScope) (values : List Expr) (element : TypeExpr) : Prop :=
   match values with
   | [] => True
-  | x :: xs => ExprTyped locals globals x element commands unavailableUnderOld ∧
-      ExprsTyped locals globals xs element commands unavailableUnderOld
+  | x :: xs => ExprTyped Γ x element ∧
+      ExprsTyped Γ xs element
 termination_by structural values
 
 /-- Trigger expressions can have different types within the same group. -/
-def TriggerTyped (locals globals : List Binding) (terms : List Expr)
-    (commands : List Command) (unavailableUnderOld : List String) : Prop :=
+def TriggerTyped (Γ : ExprScope) (terms : List Expr) : Prop :=
   match terms with
   | [] => True
-  | x :: xs => (∃ t, ExprTyped locals globals x t commands unavailableUnderOld) ∧
-      TriggerTyped locals globals xs commands unavailableUnderOld
+  | x :: xs => (∃ t, ExprTyped Γ x t) ∧
+      TriggerTyped Γ xs
 termination_by structural terms
 
-def TriggersTyped (locals globals : List Binding) (groups : List (List Expr))
-    (commands : List Command) (unavailableUnderOld : List String) : Prop :=
+def TriggersTyped (Γ : ExprScope) (groups : List (List Expr)) : Prop :=
   match groups with
   | [] => True
-  | g :: gs => TriggerTyped locals globals g commands unavailableUnderOld ∧
-      TriggersTyped locals globals gs commands unavailableUnderOld
+  | g :: gs => TriggerTyped Γ g ∧
+      TriggersTyped Γ gs
 termination_by structural groups
 
 end
@@ -268,7 +280,7 @@ mutual
 
 def StatementTyped (program : Program) (locals : List Binding) (statement : Statement)
     (procedure : Option Procedure := none) (labels : List String := []) : Prop :=
-  let typed (expr : Expr) (sort : TypeExpr) := ExprTyped locals program.globals expr sort program.commands
+  let typed := ExprTyped (program.exprScope locals)
   match statement with
   | .declare binding _ => freshName Binding.name locals program.globals binding.name
   | .initialize binding rhs _ => freshName Binding.name locals program.globals binding.name ∧ typed rhs binding.type
@@ -309,12 +321,12 @@ structure ProcedureWellFormed (program : Program) (procedure : Procedure) : Prop
   names : ((procedure.inputs ++ procedure.outputs ++ program.globals).map Binding.name).Nodup
   specs : ∀ clause ∈ procedure.specs, match clause with
     | .requires condition .. =>
-      ExprTyped procedure.inputs program.globals condition .bool program.commands procedure.modifiedGlobals
+      ExprTyped (program.exprScope procedure.inputs procedure.modifiedGlobals) condition .bool
     | .ensures condition .. =>
-      ExprTyped (procedure.inputs ++ procedure.outputs) program.globals condition .bool program.commands
+      ExprTyped (program.exprScope (procedure.inputs ++ procedure.outputs)) condition .bool
     | .modifies names _ => ∀ name ∈ names, name ∈ program.globals.map Binding.name
   decreases : ∀ measure ∈ procedure.decreases,
-    ExprTyped procedure.inputs program.globals measure .int program.commands
+    ExprTyped (program.exprScope procedure.inputs) measure .int
   body : ∃ statements, procedure.body = some statements ∧
     BlockTyped program (procedure.inputs ++ procedure.outputs) statements (some procedure) [procedure.name]
 
@@ -329,12 +341,13 @@ def CommandTyped (program : Program) (earlier : List Command) : Command → Prop
     match function.typeParams, function.body with
     | [], some (.expression body) =>
       let parameters := function.parameters.map fun p => Binding.mk p.name p.type
-      (parameters.map Binding.name).Nodup ∧ ExprTyped parameters [] body function.result earlier ∧
+      let Γ : ExprScope := { locals := parameters, commands := earlier }
+      (parameters.map Binding.name).Nodup ∧ ExprTyped Γ body function.result ∧
         (∀ clause ∈ function.specs, match clause with
-          | .requires condition .. => ExprTyped parameters [] condition .bool earlier
+          | .requires condition .. => ExprTyped Γ condition .bool
           | _ => False)
     | _, _ => True
-  | .constant _ sort (some value) _ _ => ExprTyped [] [] value sort earlier
+  | .constant _ sort (some value) _ _ => ExprTyped { commands := earlier } value sort
   | .block .. => False
   | _ => True
 

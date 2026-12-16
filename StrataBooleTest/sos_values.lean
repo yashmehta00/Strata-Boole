@@ -74,21 +74,24 @@ private def number (n : Nat) : AST.Expr := .literal (.int n)
 private def sourceNumber (n : Nat) : Boole.Expr := .natToInt default ⟨default, n⟩
 private def addition : AST.Expr := .binary .add (number 4) (number 5)
 
-example : ExprTyped [] [] addition .int := by
+example : ExprTyped {} addition .int := by
   simp [ExprTyped, Expr.type?, Expr.info, addition, number, binaryResult, literalSort]
   decide
 example : EvalExpr {} addition (.int 9) := rfl
 
 -- Function arguments use the surrounding expression's variable scope.
-example : ExprTyped [⟨"x", .int⟩] []
-    (.apply (.symbol "f") (.variable (.local "x"))) .bool
-    [.function { name := "f", parameters := [⟨"arg", .int, false⟩], result := .bool }] := by
+example : ExprTyped
+    { locals := [⟨"x", .int⟩]
+      commands := [.function { name := "f", parameters := [⟨"arg", .int, false⟩], result := .bool }] }
+    (.apply (.symbol "f") (.variable (.local "x"))) .bool := by
   exact ⟨Or.inl rfl, .int, by simp [ExprTyped, Expr.type?, Expr.info], by simp [ExprTyped, Expr.type?, Expr.info]⟩
 
 -- The global is visible normally, but a precondition cannot read its snapshot.
-example : ExprTyped [] [⟨"g", .int⟩] (.variable (.global "g")) .int [] ["g"] := by
+example : ExprTyped { globals := [⟨"g", .int⟩], unavailableUnderOld := ["g"] }
+    (.variable (.global "g")) .int := by
   simp [ExprTyped, Expr.type?, Expr.info]
-example : ¬ ExprTyped [] [⟨"g", .int⟩] (.old (.variable (.global "g"))) .int [] ["g"] := by
+example : ¬ ExprTyped { globals := [⟨"g", .int⟩], unavailableUnderOld := ["g"] }
+    (.old (.variable (.global "g"))) .int := by
   simp [ExprTyped, Expr.type?, Expr.info, globalsUnderOld]
 
 -- Both real addition spellings build the same recursive expression.
@@ -141,7 +144,7 @@ private def badDivision : AST.Expr :=
   .binary .div (.variable (.local "a")) (.variable (.local "b"))
 
 -- Real division is well typed even when its execution encounters a zero divisor.
-example : ExprTyped [⟨"a", .real⟩, ⟨"b", .real⟩] [] badDivision .real := by
+example : ExprTyped { locals := [⟨"a", .real⟩, ⟨"b", .real⟩] } badDivision .real := by
   simp [ExprTyped, Expr.type?, Expr.info, badDivision, binaryResult]
   decide
 

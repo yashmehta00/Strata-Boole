@@ -15,45 +15,8 @@ It is noncomputable in general because it includes operations on Mathlib reals.
 -/
 
 public section
-namespace Strata.Boole.AST
-open Strata.Boole.Semantics
-
-/-- Exact real literals share a cast with the Hoare compiler. Keeping the cast
-opaque to `cbv` lets reflection reduce syntax without unfolding Mathlib reals. -/
-@[cbv_opaque, expose] noncomputable def rationalReal (value : Rat) : _root_.Real := (value : _root_.Real)
-
-/-- Interpret a source literal as a runtime value. -/
-@[expose] noncomputable def Literal.toValue : Literal → Value
-  | .bool value => .bool value
-  | .int value => .int value
-  | .nat value => .nat value
-  | .real value => .real (rationalReal value)
-  | .string value => .string value
-  | .bitvec width value => .bitvec width value
-
-end Strata.Boole.AST
-
 namespace Strata.Boole.Semantics
 open Strata.Boole.AST
-
-/-- Only types with a known carrier can be used for execution. A named type or
-parameter needs an interpretation even when nested under a collection or arrow. -/
-@[expose] def interpretType : TypeExpr → Option ValueType
-  | .bool => some .bool | .int => some .int | .nat => some .nat
-  | .real => some .real | .string => some .string | .regex => some .regex
-  | .bitvec w => some (.bitvec w)
-  | .map k v => ValueType.map <$> interpretType k <*> interpretType v
-  | .sequence t => ValueType.sequence <$> interpretType t
-  | .set t => ValueType.set <$> interpretType t
-  | .arrow a b => ValueType.arrow <$> interpretType a <*> interpretType b
-  | .pair a b => ValueType.pair <$> interpretType a <*> interpretType b
-  | .option t => ValueType.option <$> interpretType t
-  | .named .. | .parameter _ => none
-termination_by structural t => t
-
-@[simp] theorem interpretType_toTypeExpr (t : ValueType) :
-    interpretType t.toTypeExpr = some t := by
-  induction t <;> simp_all [ValueType.toTypeExpr, interpretType]
 
 noncomputable section
 

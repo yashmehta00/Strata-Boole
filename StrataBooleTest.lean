@@ -76,3 +76,5 @@ import StrataBooleTest.hoare
 import StrataBooleTest.hoare_reals
 import StrataBooleTest.sos_values
 import StrataBooleTest.native_ast
+import StrataBooleTest.frontend_spec
+import StrataBooleTest.typed_expr
