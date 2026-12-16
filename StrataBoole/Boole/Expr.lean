@@ -176,8 +176,8 @@ private def invertTyping {child : Expr} (resolved : Resolved child) {remaining :
     rw [eq, same]
     exact ⟨typed, rest⟩⟩
 
--- Only these operators permit distinct operand sorts. All others can
--- share one native carrier, as a consequence of their typing rule.
+-- The false cases allow different operand sorts. For every other operator,
+-- operandSortsEqual proves that both operands share a carrier.
 private def requiresSameSort : BinaryOp → Bool
   | .pair | .mapGet | .getOrElse | .seqBuild | .seqContains
   | .seqSelect _ | .seqTake _ | .seqDrop _ => false
@@ -200,7 +200,7 @@ private theorem operandSortsEqual {op : BinaryOp} {a b t : ValueType} (h : requi
 The two proofs follow the syntax tree. At each node the first component
 concerns its annotation (already accounted for), and the rest describes
 its children. In the patterns below, `rx` certifies that `x` is resolved
-and `hx` certifies its type. The two proofs are erased by Lean. -/
+and `hx` certifies its type. Lean erases both proofs. -/
 def denoteExpr {Γ : ExprScope} (e : Expr) (t : ValueType)
     (resolved : Resolved e) (typed : ExprTyped Γ e t.toTypeExpr)
     (symbols : Symbols := noSymbols) : Build (Expression t) :=
@@ -318,7 +318,7 @@ where
   opResult (a : ValueType) (rule : some a.toTypeExpr = some t.toTypeExpr) :=
     typedResult a (Option.some.inj rule)
 
-  -- Primitive operators. All dispatch is on static sorts.
+  /- Unary operators -/
   unary (op : UnaryOp) (a : ValueType)
       (rule : unaryResult op a.toTypeExpr = some t.toTypeExpr) (x : Expression a) :
       Build (Expression t) :=
@@ -350,6 +350,7 @@ where
       return tail
     | _, _ => .error .unsupportedOperation
 
+  /- Arithmetic and comparisons shared by numeric sorts -/
   checkedDiv {α : Type} [Zero α] [DecidableEq α] (op : α → α → α) (x y : α) :
       Except RuntimeError α :=
     if y = 0 then .error .divisionByZero else .ok (op x y)
@@ -391,6 +392,7 @@ where
       (rule : (if a.toTypeExpr != a.toTypeExpr then none else some r.toTypeExpr) = some t.toTypeExpr) :=
     opResult r (by split at rule <;> first | contradiction | exact rule)
 
+  /- Binary operators whose operands share a carrier -/
   sameSort (op : BinaryOp) (l : ValueType)
       (rule : binaryResult op l.toTypeExpr l.toTypeExpr = some t.toTypeExpr)
       (x y : Expression l) : Build (Expression t) := open Classical in
@@ -416,28 +418,26 @@ where
     | arith, .int => numeric .int x y arith rule
     | arith, .nat => numeric .nat x y arith rule
     | arith, .real => numeric .real x y arith rule
-    | bvOp, .bitvec w =>
-      match bvOp with
-      | .bitAnd => sameResult (.bitvec w) rule (lift₂ (· &&& ·) x y)
-      | .bitOr => sameResult (.bitvec w) rule (lift₂ (· ||| ·) x y)
-      | .bitXor => sameResult (.bitvec w) rule (lift₂ (· ^^^ ·) x y)
-      | .shl => sameResult (.bitvec w) rule (lift₂ (· <<< ·) x y)
-      | .logicalShr => sameResult (.bitvec w) rule (lift₂ (· >>> ·) x y)
-      | .arithmeticShr => sameResult (.bitvec w) rule (lift₂ (fun u v => u.sshiftRight v.toNat) x y)
-      | .signedLt => sameResult .bool rule (lift₂ BitVec.slt x y)
-      | .signedLe => sameResult .bool rule (lift₂ BitVec.sle x y)
-      | .signedGt => sameResult .bool rule (lift₂ (flip BitVec.slt) x y)
-      | .signedGe => sameResult .bool rule (lift₂ (flip BitVec.sle) x y)
-      | .div => sameResult (.bitvec w) rule (lift₂M (checkedDiv BitVec.udiv) x y)
-      | .signedDiv => sameResult (.bitvec w) rule (lift₂M (checkedDiv BitVec.sdiv) x y)
-      | .mod => sameResult (.bitvec w) rule (lift₂ BitVec.umod x y)
-      | .signedMod => sameResult (.bitvec w) rule (lift₂ BitVec.smod x y)
-      | arith => numeric (.bitvec w) x y arith rule
+    | .bitAnd, .bitvec w => sameResult (.bitvec w) rule (lift₂ (· &&& ·) x y)
+    | .bitOr, .bitvec w => sameResult (.bitvec w) rule (lift₂ (· ||| ·) x y)
+    | .bitXor, .bitvec w => sameResult (.bitvec w) rule (lift₂ (· ^^^ ·) x y)
+    | .shl, .bitvec w => sameResult (.bitvec w) rule (lift₂ (· <<< ·) x y)
+    | .logicalShr, .bitvec w => sameResult (.bitvec w) rule (lift₂ (· >>> ·) x y)
+    | .arithmeticShr, .bitvec w => sameResult (.bitvec w) rule (lift₂ (fun u v => u.sshiftRight v.toNat) x y)
+    | .signedLt, .bitvec w => sameResult .bool rule (lift₂ BitVec.slt x y)
+    | .signedLe, .bitvec w => sameResult .bool rule (lift₂ BitVec.sle x y)
+    | .signedGt, .bitvec w => sameResult .bool rule (lift₂ (flip BitVec.slt) x y)
+    | .signedGe, .bitvec w => sameResult .bool rule (lift₂ (flip BitVec.sle) x y)
+    | .div, .bitvec w => sameResult (.bitvec w) rule (lift₂M (checkedDiv BitVec.udiv) x y)
+    | .signedDiv, .bitvec w => sameResult (.bitvec w) rule (lift₂M (checkedDiv BitVec.sdiv) x y)
+    | .mod, .bitvec w => sameResult (.bitvec w) rule (lift₂ BitVec.umod x y)
+    | .signedMod, .bitvec w => sameResult (.bitvec w) rule (lift₂ BitVec.smod x y)
+    | arith, .bitvec w => numeric (.bitvec w) x y arith rule
     | _, _ => .error .unsupportedOperation
 
-  -- An operator requiring equal input sorts (e.g. a map key and its index)
-  -- gives both the equality and the result type in a single typing premise.
-  matching {a b : ValueType} {r : TypeExpr}
+  -- For a lookup m[i], the index must have the map’s key type. Extract
+  -- that equality and the result type from the same signature rule.
+  matchingSorts {a b : ValueType} {r : TypeExpr}
       (rule : (if a.toTypeExpr == b.toTypeExpr then some r else none) = some t.toTypeExpr) :
       a = b ∧ some r = some t.toTypeExpr := by
     split at rule
@@ -446,23 +446,23 @@ where
 
   binary (op : BinaryOp) (a b : ValueType)
       (rule : binaryResult op a.toTypeExpr b.toTypeExpr = some t.toTypeExpr)
-      (x : Expression a) (y : Expression b) : Build (Expression t) := open Classical in
+      (x : Expression a) (y : Expression b) : Build (Expression t) :=
     if h : requiresSameSort op then
       have eq := operandSortsEqual h rule
       sameSort op a (by subst b; exact rule) x (eq.symm ▸ y)
     else match op, a, b with
     | .pair, l, r => opResult (.pair l r) rule (lift₂ Prod.mk x y)
-    | .mapGet, .map k v, i => do
-      have ⟨eq, resultType⟩ := matching rule
+    | .mapGet, .map k v, i =>
+      have ⟨eq, resultType⟩ := matchingSorts rule
       opResult v resultType (lift₂ (fun f j => f j) x (eq.symm ▸ y))
-    | .getOrElse, .option s, d => do
-      have ⟨eq, resultType⟩ := matching rule
+    | .getOrElse, .option s, d =>
+      have ⟨eq, resultType⟩ := matchingSorts rule
       opResult s resultType (lift₂ Option.getD x (eq.symm ▸ y))
-    | .seqBuild, .sequence s, r => do
-      have ⟨eq, resultType⟩ := matching rule
+    | .seqBuild, .sequence s, r =>
+      have ⟨eq, resultType⟩ := matchingSorts rule
       opResult (.sequence s) resultType (lift₂ (fun xs v => xs ++ [v]) x (eq.symm ▸ y))
-    | .seqContains, .sequence s, r => do
-      have ⟨eq, resultType⟩ := matching rule
+    | .seqContains, .sequence s, r =>
+      have ⟨eq, resultType⟩ := matchingSorts rule
       letI := equality s
       opResult .bool resultType (lift₂ (fun xs v => decide (v ∈ xs)) x (eq.symm ▸ y))
     | .seqSelect .checked, .sequence s, .int =>
@@ -477,12 +477,13 @@ where
     -- Unchecked sequence operations still need a meaning for out-of-range indices.
     | _, _, _ => .error .unsupportedOperation
 
+  /- Map and sequence updates, and sequence slices -/
   ternary (op : TernaryOp) (a b c : ValueType)
       (rule : ternaryResult op a.toTypeExpr b.toTypeExpr c.toTypeExpr = some t.toTypeExpr)
       (x : Expression a) (y : Expression b) (z : Expression c) :
-      Build (Expression t) := open Classical in
+      Build (Expression t) :=
     match op, a, b, c with
-    | .mapSet, .map k v, i, r => do
+    | .mapSet, .map k v, i, r =>
       have ⟨keyType, valueType, resultType⟩ :
           k = i ∧ v = r ∧ some (.map k v : ValueType).toTypeExpr = some t.toTypeExpr := by
         simpa [ternaryResult, ValueType.toTypeExpr, and_assoc] using rule
@@ -493,8 +494,8 @@ where
         return fun j =>
           letI := equality k
           if j = key then replacement else f j
-    | .seqUpdate .checked, .sequence s, .int, r => do
-      have ⟨eq, resultType⟩ := matching rule
+    | .seqUpdate .checked, .sequence s, .int, r =>
+      have ⟨eq, resultType⟩ := matchingSorts rule
       opResult (.sequence s) resultType fun σ => do
         let xs ← x σ
         let i ← y σ
