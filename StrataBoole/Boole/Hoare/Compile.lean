@@ -7,7 +7,7 @@ module
 public import StrataBoole.Boole.Hoare.Rules
 public import StrataBoole.Boole.Hoare.State
 public import StrataBoole.Boole.Hoare.Source
-import StrataBoole.Boole.Typing
+import StrataBoole.Boole.FrontendDraft.OperatorTypes
 import all StrataBoole.Boole.Expressions
 import all StrataBoole.Boole.AST.BooleAST
 import all StrataBoole.Boole.State

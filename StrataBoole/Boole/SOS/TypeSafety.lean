@@ -6,6 +6,7 @@ module
 
 public import StrataBoole.Boole.SOS.Execution
 public import StrataBoole.Boole.Typing
+public import StrataBoole.Boole.Expr
 import all StrataBoole.Boole.SOS.Execution
 import all StrataBoole.Boole.Typing
 import all StrataBoole.Boole.State
@@ -44,6 +45,50 @@ theorem StateTyped.entry {program : Program} {procedure : Procedure} {initial : 
   refine ⟨locals, globals, ?_⟩
   rw [← globals, List.filter_map]
   rfl
+
+-- A declaration determines the first matching slot when names are unique.
+private theorem lookup_declared {store : Store} {name : String} {t : ValueType}
+    (unique : ((store.map Binding.ofEntry).map Binding.name).Nodup)
+    (declared : ⟨name, t.toTypeExpr⟩ ∈ store.map Binding.ofEntry) :
+    ∃ x : t.Carrier, store.lookup name = some ⟨t, x⟩ := by
+  induction store with
+  | nil => simp at declared
+  | cons entry rest ih =>
+    obtain ⟨key, ⟨a, x⟩⟩ := entry
+    rw [List.map_cons, List.mem_cons] at declared
+    rw [List.map_cons, List.map_cons, List.nodup_cons] at unique
+    rcases declared with eq | mem
+    · obtain ⟨rfl, types⟩ := Binding.mk.inj eq
+      obtain rfl := ValueType.toTypeExpr_injective types
+      exact ⟨x, by simp [Store.lookup]⟩
+    · have ne : key ≠ name := by
+        rintro rfl
+        exact unique.1 (List.mem_map.mpr ⟨_, mem, rfl⟩)
+      obtain ⟨v, found⟩ := ih unique.2 mem
+      exact ⟨v, by simpa [Store.lookup, ne] using found⟩
+
+/-- A variable declared in the current procedure scope reads successfully
+at its declared type. No whole-program preservation assumption is needed. -/
+theorem StateTyped.read {program : Program} {locals state procedure ref info} {t : ValueType}
+    (wf : ProgramWellFormed program) (env : StateTyped program locals state procedure)
+    (typed : ExprTyped (program.exprScope locals) (.variable ref info) t.toTypeExpr) :
+    ∃ x, Typed.Expression.read t ref state = .ok x := by
+  have lookup : ∃ x : t.Carrier, state.lookup ref = some ⟨t, x⟩ := by
+    cases ref with
+    | «local» name =>
+      apply lookup_declared
+      · change (state.bindings.map Binding.name).Nodup
+        rw [env.locals.2]
+        exact env.locals.1
+      · change _ ∈ state.bindings
+        rw [env.locals.2]
+        exact typed.2
+    | «global» name =>
+      apply lookup_declared
+      · rw [env.globals]; exact wf.globalNames
+      · rw [env.globals]; exact typed.2
+  obtain ⟨v, found⟩ := lookup
+  exact ⟨v, by simp [Typed.Expression.read, found]; rfl⟩
 
 /-- Successful evaluation in a typed state has the declared result type.
 Partial operations can still report a runtime error. -/

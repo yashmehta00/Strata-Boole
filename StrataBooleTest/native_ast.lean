@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 import StrataBoole.Verify
 import StrataBoole.Boole.AST.ASTAdapter
 import StrataBoole.Boole.SOS.Execution
-import StrataBoole.Boole.Typing
+import StrataBoole.Boole.FrontendDraft.OperatorTypes
 import StrataDDM.Integration.Lean.HashCommands
 
 namespace Strata.Boole.AST.Tests
@@ -73,9 +73,11 @@ example : interpretType (.map .int (.sequence .bool)) = some (.map .int (.sequen
 example : interpretType (.sequence (.named "Address" [])) = none := rfl
 example : interpretType (.arrow (.parameter "T") .int) = none := rfl
 
-private def table : Expr := .variable (.local "m")
-private def idx : Expr := .literal (.int 1)
-private def flag : Expr := .literal (.bool true)
+attribute [local simp] Option.elim
+
+private def table : Expr := .variable (.local "m") { type? := some (.map .int .bool) }
+@[local simp] private def idx : Expr := .literal (.int 1) { type? := some .int }
+@[local simp] private def flag : Expr := .literal (.bool true) { type? := some .bool }
 
 -- A parsed tree can contain an unknown name and an untyped operator.
 -- Resolution replaces stale metadata and annotates the children independently.
@@ -94,6 +96,12 @@ private def comparison : Expr :=
 #guard (resolveExpr {} (.binary .extEq (.unary (.mapConst .int) flag)
     (.unary (.mapConst .int) flag))).isOk
 #guard binaryResult .div (.bitvec 8) (.bitvec 8) == some (.bitvec 8)
+
+-- Equal operands alone do not justify an arithmetic operation or its result annotation.
+example : ¬ BinaryTyped .add .int .real .int := by simp [BinaryTyped]
+example : ¬ BinaryTyped .add .bool .bool .bool := by simp [BinaryTyped, Numeric]
+example : ¬ BinaryTyped .lt .int .int .int := by simp [BinaryTyped]
+example : ¬ BinaryTyped .bitAnd (.bitvec 8) (.bitvec 16) (.bitvec 8) := by simp [BinaryTyped]
 #guard !(resolveExpr {} (.binary .add flag flag { type? := some .int })).isOk
 #guard !(resolveExpr {} (.binary .add idx flag)).isOk
 #guard !(resolveExpr {} (.binary .add (.literal (.bitvec 8 1)) (.literal (.bitvec 16 1)))).isOk
@@ -126,19 +134,17 @@ example : ¬ ExprTyped {} (.literal (.int 1) { type? := some .bool }) .int := by
   simp [ExprTyped, Expr.type?, Expr.info]
 
 example : ExprTyped { locals := [⟨"m", .map .int .bool⟩] }
-    (.ternary .mapSet table idx flag) (.map .int .bool) := by
-  simp [ExprTyped, Expr.type?, Expr.info, table, idx, flag, ternaryResult, literalSort]
-  decide
+    (.ternary .mapSet table idx flag { type? := some (.map .int .bool) }) (.map .int .bool) := by
+  simp [ExprTyped, Expr.type?, Expr.info, table, idx, flag, TernaryTyped, literalSort]
 
 example : ¬ ExprTyped { locals := [⟨"m", .map .int .bool⟩] }
-    (.binary .mapGet table flag) .bool := by
-  simp [ExprTyped, Expr.type?, Expr.info, table, flag, binaryResult, literalSort]
-  decide
+    (.binary .mapGet table flag { type? := some .bool }) .bool := by
+  simp [ExprTyped, Expr.type?, Expr.info, table, flag, BinaryTyped, literalSort]
 
-example : ExprTyped {} (.seqLiteral .int []) (.sequence .int) := by
+example : ExprTyped {} (.seqLiteral .int [] { type? := some (.sequence .int) }) (.sequence .int) := by
   simp [ExprTyped, Expr.type?, Expr.info, ExprsTyped]
 
-example : ¬ ExprTyped {} (.seqLiteral .int [idx, flag]) (.sequence .int) := by
+example : ¬ ExprTyped {} (.seqLiteral .int [idx, flag] { type? := some (.sequence .int) }) (.sequence .int) := by
   simp [ExprTyped, Expr.type?, Expr.info, ExprsTyped, idx, flag, literalSort]
 
 -- Empty spellings share a literal node. A generic type parameter stays in scope.
@@ -184,21 +190,20 @@ procedure inspect() {
   | _ => false
 
 example : ExprTyped {}
-    (.unary .snd (.binary .pair idx flag)) .bool := by
-  simp [ExprTyped, Expr.type?, Expr.info, unaryResult, binaryResult, idx, flag, literalSort]
+    (.unary .snd (.binary .pair idx flag { type? := some (.pair .int .bool) }) { type? := some .bool }) .bool := by
+  simp [ExprTyped, Expr.type?, Expr.info, UnaryTyped, BinaryTyped, idx, flag, literalSort]
 
-example : ¬ ExprTyped {} (.binary .pair flag idx) (.pair .int .bool) := by
-  simp [ExprTyped, Expr.type?, Expr.info, binaryResult, idx, flag, literalSort]
+example : ¬ ExprTyped {} (.binary .pair flag idx { type? := some (.pair .int .bool) }) (.pair .int .bool) := by
+  simp [ExprTyped, Expr.type?, Expr.info, BinaryTyped, idx, flag, literalSort]
 
-example : ExprTyped {} (.unary .not (.unary .isSome (.optionNone .int))) .bool := by
-  simp [ExprTyped, Expr.type?, Expr.info, unaryResult]
+example : ExprTyped {} (.unary .not (.unary .isSome (.optionNone .int { type? := some (.option .int) }) { type? := some .bool }) { type? := some .bool }) .bool := by
+  simp [ExprTyped, Expr.type?, Expr.info, UnaryTyped]
 
-example : ExprTyped {} (.unary .optionGet (.unary .optionSome idx)) .int := by
-  simp [ExprTyped, Expr.type?, Expr.info, unaryResult, idx, literalSort]
+example : ExprTyped {} (.unary .optionGet (.unary .optionSome idx { type? := some (.option .int) }) { type? := some .int }) .int := by
+  simp [ExprTyped, Expr.type?, Expr.info, UnaryTyped, idx, literalSort]
 
-example : ¬ ExprTyped {} (.binary .getOrElse (.optionNone .int) flag) .int := by
-  simp [ExprTyped, Expr.type?, Expr.info, binaryResult, flag, literalSort]
-  decide
+example : ¬ ExprTyped {} (.binary .getOrElse (.optionNone .int { type? := some (.option .int) }) flag { type? := some .int }) .int := by
+  simp [ExprTyped, Expr.type?, Expr.info, BinaryTyped, flag, literalSort]
 
 example : interpretType (.option (.pair .int .bool)) = some (.option (.pair .int .bool)) := rfl
 
@@ -251,44 +256,42 @@ private def binderBody := ((adapt binders).bind (·.findProcedure? "scoped")).bi
         (.binary .lt (.variable (.local "i") _) (.variable (.local "j") _) _) _) _) _ _] => true
   | _ => false
 
-private def xRef : Expr := .variable (.local "x")
+@[local simp] private def boolRef : Expr := .variable (.local "x") { type? := some .bool }
+private def xRef : Expr := .variable (.local "x") { type? := some .int }
 
 -- The outer integer is visible in the initializer. The inner Boolean shadows
 -- it only in the body, where using it as an integer must fail.
 example : ExprTyped { locals := [⟨"x", .int⟩] }
-    (.let_in ⟨"x", .bool⟩ (.binary .eq xRef idx) xRef) .bool := by
-  simp [ExprTyped, Expr.type?, Expr.info, bindLocals, xRef, idx, binaryResult, literalSort]
-  decide
+    (.let_in ⟨"x", .bool⟩ (.binary .eq xRef idx { type? := some .bool }) boolRef { type? := some .bool }) .bool := by
+  simp [ExprTyped, Expr.type?, Expr.info, bindLocals, xRef, idx, BinaryTyped, literalSort]
 
 example : ¬ ExprTyped { locals := [⟨"x", .int⟩] }
-    (.let_in ⟨"x", .bool⟩ flag (.binary .eq xRef idx)) .bool := by
-  simp [ExprTyped, Expr.type?, Expr.info, bindLocals, xRef, flag, idx, binaryResult, literalSort]
-  decide
+    (.let_in ⟨"x", .bool⟩ flag (.binary .eq boolRef idx { type? := some .bool }) { type? := some .bool }) .bool := by
+  simp [ExprTyped, Expr.type?, Expr.info, bindLocals, flag, idx, BinaryTyped, literalSort]
 
-example : ¬ ExprTyped {} (.let_in ⟨"x", .bool⟩ xRef flag) .bool := by
-  simp [ExprTyped, Expr.type?, Expr.info, xRef]
+example : ¬ ExprTyped {} (.let_in ⟨"x", .bool⟩ boolRef flag { type? := some .bool }) .bool := by
+  simp [ExprTyped, Expr.type?, Expr.info]
 
-example : ¬ ExprTyped {} (.let_in ⟨"x", .int⟩ idx idx) .int := by
+example : ¬ ExprTyped {} (.let_in ⟨"x", .int⟩ idx idx { type? := some .int }) .int := by
   simp [ExprTyped, Expr.type?, Expr.info]
 
 example : ExprTyped {}
-    (Expr.quant.forall [⟨"x", .bool⟩] [[xRef, idx]] xRef) .bool := by
-  simp [ExprTyped, Expr.type?, Expr.info, bindLocals, TriggerTyped, TriggersTyped, xRef, idx, literalSort]
+    (Expr.quant.forall [⟨"x", .bool⟩] [[boolRef, idx]] boolRef { type? := some .bool }) .bool := by
+  simp [ExprTyped, Expr.type?, Expr.info, bindLocals, TriggerTyped, TriggersTyped, idx, literalSort]
 
 example : ¬ ExprTyped {}
-    (Expr.quant.exists [⟨"y", .bool⟩] [[xRef]] flag) .bool := by
-  simp [ExprTyped, Expr.type?, Expr.info, bindLocals, TriggerTyped, TriggersTyped, xRef]
+    (Expr.quant.exists [⟨"y", .bool⟩] [[boolRef]] flag { type? := some .bool }) .bool := by
+  simp [ExprTyped, Expr.type?, Expr.info, bindLocals, TriggerTyped, TriggersTyped]
 
-private def firstArg : Expr := .lambda [⟨"x", .int⟩, ⟨"b", .bool⟩] xRef
+private def firstArg : Expr := .lambda [⟨"x", .int⟩, ⟨"b", .bool⟩] xRef { type? := some (.arrow .int (.arrow .bool .int)) }
 
 example : ExprTyped {} firstArg (.arrow .int (.arrow .bool .int)) := by
   simp [ExprTyped, Expr.type?, Expr.info, firstArg, bindLocals, xRef]
 
-example : ExprTyped {} (.apply (.apply firstArg idx) flag) .int := by
-  refine ⟨Or.inl rfl, .bool, ⟨Or.inl rfl, .int, ?_, Or.inl rfl, rfl⟩, Or.inl rfl, rfl⟩
-  simp [ExprTyped, Expr.type?, Expr.info, firstArg, bindLocals, xRef]
+example : ExprTyped {} (.apply (.apply firstArg idx { type? := some (.arrow .bool .int) }) flag { type? := some .int }) .int := by
+  simp [ExprTyped, Expr.type?, Expr.info, firstArg, bindLocals, xRef, literalSort]
 
-example : ¬ ExprTyped {} (.apply firstArg flag) (.arrow .bool .int) := by
+example : ¬ ExprTyped {} (.apply firstArg flag { type? := some (.arrow .bool .int) }) (.arrow .bool .int) := by
   simp [ExprTyped, Expr.type?, Expr.info, firstArg, bindLocals, xRef, flag, literalSort]
 
 private def matching :=
@@ -322,18 +325,18 @@ procedure inspectMatches(o : option (pair int bool), b : Box int, x : int) {
   | _ => false
 
 private def nested : Expr :=
-  .unary .optionSome (.binary .pair idx flag)
+  .unary .optionSome (.binary .pair idx flag { type? := some (.pair .int .bool) }) { type? := some (.option (.pair .int .bool)) }
 
 private def extractX (e : Expr) : Expr :=
-  .pattern_match e [(.some (.pair (.bind ⟨"x", .int⟩) .wildcard), xRef), (.none, .literal (.int 0))]
+  .pattern_match e [(.some (.pair (.bind ⟨"x", .int⟩) .wildcard), xRef), (.none, .literal (.int 0) { type? := some .int })] { type? := some .int }
 
 -- A binding from the first arm is invisible in the second.
 #guard !(resolveExpr {} (.pattern_match nested
     [(.some (.pair (.bind ⟨"x", .int⟩) .wildcard), .ident "x"), (.none, .ident "x")])).isOk
 
 example : ExprTyped {} (extractX nested) .int := by
-  refine ⟨Or.inl rfl, by simp, .option (.pair .int .bool), ?_, ?_, ?_⟩
-  · simp [ExprTyped, Expr.type?, Expr.info, nested, unaryResult, binaryResult, idx, flag, literalSort]
+  refine ⟨rfl, by simp, ?_, ?_, ?_⟩
+  · simp [ExprTyped, Expr.type?, Expr.info, nested, UnaryTyped, BinaryTyped, idx, flag, literalSort]
   · simp [Exhaustive, irrefutable]
   · simp [ArmsTyped, PatternTyped, Pattern.bindings, ExprTyped, Expr.type?, Expr.info, xRef, literalSort, bindLocals]
 

@@ -70,28 +70,27 @@ example : EvalExpr after (.variable (.local "x")) (.int 5) := rfl
 example : EvalExpr after (.variable (.local "temporary")) (.bool true) := rfl
 example (value : Value) : EvalExpr { locals := [("x", value)] } (.variable (.local "x")) value := rfl
 
-private def number (n : Nat) : AST.Expr := .literal (.int n)
+private def number (n : Nat) : AST.Expr := .literal (.int n) { type? := some .int }
 private def sourceNumber (n : Nat) : Boole.Expr := .natToInt default ⟨default, n⟩
-private def addition : AST.Expr := .binary .add (number 4) (number 5)
+private def addition : AST.Expr := .binary .add (number 4) (number 5) { type? := some .int }
 
 example : ExprTyped {} addition .int := by
-  simp [ExprTyped, Expr.type?, Expr.info, addition, number, binaryResult, literalSort]
-  decide
+  simp [ExprTyped, Expr.type?, Expr.info, Option.elim, addition, number, BinaryTyped, Numeric, literalSort]
 example : EvalExpr {} addition (.int 9) := rfl
 
 -- Function arguments use the surrounding expression's variable scope.
 example : ExprTyped
     { locals := [⟨"x", .int⟩]
       commands := [.function { name := "f", parameters := [⟨"arg", .int, false⟩], result := .bool }] }
-    (.apply (.symbol "f") (.variable (.local "x"))) .bool := by
-  exact ⟨Or.inl rfl, .int, by simp [ExprTyped, Expr.type?, Expr.info], by simp [ExprTyped, Expr.type?, Expr.info]⟩
+    (.apply (.symbol "f" { type? := some (.arrow .int .bool) }) (.variable (.local "x") { type? := some .int }) { type? := some .bool }) .bool := by
+  simp [ExprTyped, Option.elim, Expr.type?, Expr.info]
 
 -- The global is visible normally, but a precondition cannot read its snapshot.
 example : ExprTyped { globals := [⟨"g", .int⟩], unavailableUnderOld := ["g"] }
-    (.variable (.global "g")) .int := by
+    (.variable (.global "g") { type? := some .int }) .int := by
   simp [ExprTyped, Expr.type?, Expr.info]
 example : ¬ ExprTyped { globals := [⟨"g", .int⟩], unavailableUnderOld := ["g"] }
-    (.old (.variable (.global "g"))) .int := by
+    (.old (.variable (.global "g") { type? := some .int }) { type? := some .int }) .int := by
   simp [ExprTyped, Expr.type?, Expr.info, globalsUnderOld]
 
 -- Both real addition spellings build the same recursive expression.
@@ -141,12 +140,12 @@ example (a b : _root_.Real) (h : b ≠ 0) :
 
 private def zeroState : State := { locals := [("a", .real 4), ("b", .real 0)] }
 private def badDivision : AST.Expr :=
-  .binary .div (.variable (.local "a")) (.variable (.local "b"))
+  .binary .div (.variable (.local "a") { type? := some .real })
+    (.variable (.local "b") { type? := some .real }) { type? := some .real }
 
 -- Real division is well typed even when its execution encounters a zero divisor.
 example : ExprTyped { locals := [⟨"a", .real⟩, ⟨"b", .real⟩] } badDivision .real := by
-  simp [ExprTyped, Expr.type?, Expr.info, badDivision, binaryResult]
-  decide
+  simp [ExprTyped, Expr.type?, Expr.info, Option.elim, badDivision, BinaryTyped, Numeric]
 
 example : readExpr {} (.fracLit default ⟨default, 3⟩ ⟨default, 2⟩) =
     .ok (.literal (.real (mkRat 3 2)) { type? := some .real }) := by cbv
@@ -160,7 +159,7 @@ private def badAssign : Statement :=
 private theorem divisionError : EvalExprError zeroState badDivision .divisionByZero := by
   simp [EvalExprError, expressionMeaningWith, expressionMeaningIn, badDivision, Expression.read, zeroState,
     Expression.binary, Expression.annotated, Expr.type?, Expr.info, Expression.evalBinary, Expression.binaryValue, Expression.safeDivideReal,
-    State.lookup, Store.lookup, Value.real, bind, Except.bind]
+    State.lookup, Store.lookup, Value.real, bind, Except.bind, interpretType, pure, Except.pure]
   rfl
 
 private theorem badAssignStep :
@@ -586,7 +585,7 @@ example : ProgramWellFormed { commands := declarationLibrary } := by
   change declarationLibrary = before ++ command :: after at shape
   have member : command ∈ declarationLibrary := by rw [shape]; simp
   simp only [declarationLibrary, List.mem_cons, List.not_mem_nil, or_false] at member
-  rcases member with rfl | rfl | rfl | rfl | rfl <;> trivial
+  rcases member with rfl | rfl | rfl | rfl | rfl <;> simp [CommandTyped, RequiresOnly]
 
 private def excludedEntry : AST.Procedure :=
   { name := "excluded", inputs := [], outputs := [], body := some [],
@@ -639,13 +638,13 @@ private def oneGlobal : AST.Program := ⟨[.global ⟨"g", .int⟩ default], def
 
 -- A declaration extends the scope for the following assignment.
 example : BlockTyped oneGlobal []
-    [.declare ⟨"x", .int⟩, .assign (.local "x") (.literal (.int 1))] := by
+    [.declare ⟨"x", .int⟩, .assign (.local "x") (.literal (.int 1) { type? := some .int })] := by
   simp [BlockTyped, StatementTyped, localsAfter, ExprTyped, Expr.type?, Expr.info, literalSort, Writable, freshName, writeAllowed, oneGlobal, Program.globals]
 
 example : StatementTyped oneGlobal [] (.branch none [] []) := by
   simp [StatementTyped, BlockTyped]
 
-example : ¬ StatementTyped oneGlobal [] (.loop none [] { decreases := some (.literal (.bool true)) }) := by
+example : ¬ StatementTyped oneGlobal [] (.loop none [] { decreases := some (.literal (.bool true) { type? := some .bool }) }) := by
   simp [StatementTyped, ExprTyped, Expr.type?, Expr.info, literalSort]
 
 example : StatementTyped oneGlobal [⟨"x", .int⟩] (.havoc (.local "x")) := by
@@ -671,7 +670,7 @@ example : CommandTyped oneGlobal [] (.procedure {
   simp [BlockTyped, StatementTyped, Writable, writeAllowed]
 
 private def baseConstant : AST.Command := .constant "base" .int (some (number 1)) false {}
-private def aliasConstant : AST.Command := .constant "alias" .int (some (.symbol "base")) false {}
+private def aliasConstant : AST.Command := .constant "alias" .int (some (.symbol "base" { type? := some .int })) false {}
 
 example : CommandTyped { commands := [baseConstant, aliasConstant] } [baseConstant] aliasConstant := by
   simp [CommandTyped, ExprTyped, Expr.type?, Expr.info, baseConstant, aliasConstant]

@@ -9,10 +9,9 @@ import all StrataBoole.Boole.Typing
 
 /-! # What a successful Boole frontend must deliver
 
-The declarative typing rules also apply to trees with missing annotations.
-The frontend has a stronger obligation, including in declarations that the
-execution semantics leaves uninterpreted. This specification is independent
-of the parser, resolver and checker used to produce the tree.
+ExprTyped validates annotations throughout each expression it checks.
+The frontend also covers attributes and declarations outside the executable
+typing rules. The same obligations apply to any parser, resolver and checker.
 -/
 
 public section
@@ -44,19 +43,6 @@ where
   arms : List (Pattern × Expr) → Prop
     | [] => True
     | (_, body) :: rest => Resolved body ∧ arms rest
-
-/-- The annotation is data in the AST. Resolution guarantees it is present. -/
-def Resolved.type {e : Expr} (r : Resolved e) : TypeExpr :=
-  e.type?.get (by rw [Resolved.eq_def] at r; exact r.1)
-
-/-- A consumer can recover the exact source type from a resolved, typed node. -/
-theorem Resolved.annotation {e : Expr} {Γ t}
-    (resolved : Resolved e) (typed : ExprTyped Γ e t) :
-    e.type? = some t := by
-  rw [Resolved.eq_def] at resolved
-  have present := resolved.1
-  rw [ExprTyped.eq_def] at typed
-  exact typed.1.resolve_left (by intro h; simp [h] at present)
 
 /-- Include all expression positions, even attributes, specifications of
 bodyless procedures and declarations accepted without a body typing rule. -/

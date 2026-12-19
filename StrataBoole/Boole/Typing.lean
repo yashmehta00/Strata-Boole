@@ -35,61 +35,65 @@ def literalSort : Literal → TypeExpr
   | .int _ => .int | .bool _ => .bool | .nat _ => .nat | .real _ => .real
   | .string _ => .string | .bitvec width _ => .bitvec width
 
-/-- Operator signatures are computed from the children. An invalid
-combination has no result, even if the parent claims a type. -/
-@[expose] def unaryResult : UnaryOp → TypeExpr → Option TypeExpr
-  | .neg, .int => some .int
-  | .neg, .real => some .real
-  | .neg, .bitvec w | .bitNot, .bitvec w => some (.bitvec w)
-  | .asUInt, .bitvec _ | .asSInt, .bitvec _ => some .int
-  | .intToBitvec w, .int => some (.bitvec w)
-  | .not, .bool => some .bool
-  | .intToNat, .int => some .nat
-  | .natToInt, .nat | .seqLength, .sequence _ => some .int
-  | .mapConst k, v => some (.map k v)
-  | .seqDropFirst, .sequence t => some (.sequence t)
-  | .fst, .pair a _ => some a
-  | .snd, .pair _ b => some b
-  | .isPair, .pair .. | .isSome, .option _ => some .bool
-  | .optionSome, t => some (.option t)
-  | .optionGet, .option t => some t
-  | _, _ => none
+/-! ## Operator typing
 
-@[expose] def binaryResult (op : BinaryOp) (a b : TypeExpr) : Option TypeExpr :=
-  match op, a, b with
-  | .pair, x, y => some (.pair x y)
-  | .mapGet, .map k v, i => if k == i then some v else none
-  | .seqSelect _, .sequence t, .int => some t
-  | .seqTake _, .sequence t, .int | .seqDrop _, .sequence t, .int => some (.sequence t)
-  | .seqBuild, .sequence t, x => if t == x then some (.sequence t) else none
-  | .seqContains, .sequence t, x => if t == x then some .bool else none
-  | .getOrElse, .option t, d => if t == d then some t else none
-  | .and, .bool, .bool | .or, .bool, .bool | .implies, .bool, .bool | .iff, .bool, .bool =>
-    some .bool
-  | _, x, y =>
-    if x != y then none else
-    match op, x with
-    | .eq, _ | .ne, _ | .extEq, .map .. => some .bool
-    | .seqAppend, .sequence _ => some x
-    | .div, .real | .div, .nat | .div, .int | .mod, .nat | .mod, .int
-    | .div, .bitvec _ | .mod, .bitvec _ => some x
+These judgments relate the annotated operand types to the annotated result.
+The frontend computes candidate types separately in FrontendDraft/OperatorTypes.
+-/
+
+@[expose] def Numeric : TypeExpr → Prop
+  | .int | .nat | .real | .bitvec _ => True
+  | _ => False
+
+@[expose] def UnaryTyped (op : UnaryOp) (a result : TypeExpr) : Prop :=
+  match op, a with
+  | .neg, .int => .int = result
+  | .neg, .real => .real = result
+  | .neg, .bitvec w | .bitNot, .bitvec w => .bitvec w = result
+  | .asUInt, .bitvec _ | .asSInt, .bitvec _ => .int = result
+  | .intToBitvec w, .int => .bitvec w = result
+  | .not, .bool => .bool = result
+  | .intToNat, .int => .nat = result
+  | .natToInt, .nat | .seqLength, .sequence _ => .int = result
+  | .mapConst k, v => .map k v = result
+  | .seqDropFirst, .sequence t => .sequence t = result
+  | .fst, .pair a _ => a = result
+  | .snd, .pair _ b => b = result
+  | .isPair, .pair .. | .isSome, .option _ => .bool = result
+  | .optionSome, t => .option t = result
+  | .optionGet, .option t => t = result
+  | _, _ => False
+
+@[expose] def BinaryTyped (op : BinaryOp) (a b result : TypeExpr) : Prop :=
+  match op with
+  | .add | .sub | .mul | .div => a = b ∧ Numeric a ∧ a = result
+  | .lt | .le | .gt | .ge => a = b ∧ Numeric a ∧ .bool = result
+  | .eq | .ne => a = b ∧ .bool = result
+  | .and | .or | .implies | .iff => a = .bool ∧ b = .bool ∧ .bool = result
+  | .pair => .pair a b = result
+  | _ => match op, a with
+    | .mod, .int | .mod, .nat | .mod, .bitvec _ => a = b ∧ a = result
     | .bitAnd, .bitvec _ | .bitOr, .bitvec _ | .bitXor, .bitvec _
     | .shl, .bitvec _ | .logicalShr, .bitvec _ | .arithmeticShr, .bitvec _
-    | .signedDiv, .bitvec _ | .signedMod, .bitvec _ => some x
+    | .signedDiv, .bitvec _ | .signedMod, .bitvec _ => a = b ∧ a = result
     | .signedLt, .bitvec _ | .signedLe, .bitvec _
-    | .signedGt, .bitvec _ | .signedGe, .bitvec _ => some .bool
-    | _, .int | _, .nat | _, .real | _, .bitvec _ =>
-      match op with
-      | .add | .sub | .mul => some x
-      | .lt | .le | .gt | .ge => some .bool
-      | _ => none
-    | _, _ => none
+    | .signedGt, .bitvec _ | .signedGe, .bitvec _
+    | .extEq, .map .. => a = b ∧ .bool = result
+    | .mapGet, .map k v => k = b ∧ v = result
+    | .getOrElse, .option t => t = b ∧ t = result
+    | .seqAppend, .sequence _ => a = b ∧ a = result
+    | .seqBuild, .sequence t => t = b ∧ a = result
+    | .seqContains, .sequence t => t = b ∧ .bool = result
+    | .seqSelect _, .sequence t => .int = b ∧ t = result
+    | .seqTake _, .sequence _ | .seqDrop _, .sequence _ => .int = b ∧ a = result
+    | _, _ => False
 
-@[expose] def ternaryResult : TernaryOp → TypeExpr → TypeExpr → TypeExpr → Option TypeExpr
-  | .mapSet, .map k v, i, x => if k == i && v == x then some (.map k v) else none
-  | .seqUpdate _, .sequence t, .int, x => if t == x then some (.sequence t) else none
-  | .seqSubrange, .sequence t, .int, .int => some (.sequence t)
-  | _, _, _, _ => none
+@[expose] def TernaryTyped (op : TernaryOp) (a b c result : TypeExpr) : Prop :=
+  match op, a with
+  | .mapSet, .map k v => k = b ∧ v = c ∧ a = result
+  | .seqUpdate _, .sequence t => .int = b ∧ t = c ∧ a = result
+  | .seqSubrange, .sequence _ => .int = b ∧ .int = c ∧ a = result
+  | _, _ => False
 
 @[expose] def globalsUnderOld (nameOf : α → String) (globals : List α) (unavailable : List String) : List α :=
   globals.filter fun binding => !unavailable.contains (nameOf binding)
@@ -158,10 +162,12 @@ def Exhaustive (commands : List Command) (t : TypeExpr) (ps : List Pattern) : Pr
 
 mutual
 
-/-- Named functions and lambdas have curried arrow types. Application checks
-one argument against the domain of the function expression. -/
+/-- A typing derivation validates the annotation at every node. When the parent
+does not determine a child's type, read it from the child. In those rules
+`type?.elim False` rejects a missing annotation. A present annotation still
+has to satisfy the recursive rule and the operator or binder signature. -/
 def ExprTyped (Γ : ExprScope) (expr : Expr) (sort : TypeExpr) : Prop :=
-  (expr.type? = none ∨ expr.type? = some sort) ∧
+  expr.type? = some sort ∧
   match expr with
   | .ident .. => False
   | .literal value _ => literalSort value = sort
@@ -176,10 +182,11 @@ def ExprTyped (Γ : ExprScope) (expr : Expr) (sort : TypeExpr) : Prop :=
       ExprTyped inner body .bool
   | .lambda parameters body _ =>
     parameters ≠ [] ∧ (parameters.map Binding.name).Nodup ∧
-      ∃ result, sort = (parameters.map Binding.type).foldr TypeExpr.arrow result ∧
-        ExprTyped { Γ with locals := bindLocals Γ.locals parameters } body result
+      body.type?.elim False fun result =>
+        ExprTyped { Γ with locals := bindLocals Γ.locals parameters } body result ∧
+        sort = (parameters.map Binding.type).foldr TypeExpr.arrow result
   | .pattern_match scrutinee arms _ =>
-    arms ≠ [] ∧ ∃ input,
+    arms ≠ [] ∧ scrutinee.type?.elim False fun input =>
       ExprTyped Γ scrutinee input ∧
       Exhaustive Γ.commands input (arms.map Prod.fst) ∧
       ArmsTyped Γ arms input sort
@@ -187,17 +194,17 @@ def ExprTyped (Γ : ExprScope) (expr : Expr) (sort : TypeExpr) : Prop :=
     sort = .bool ∧ ExprTyped Γ value binding.type ∧
       ExprTyped { Γ with locals := bindLocals Γ.locals [binding] } body .bool
   | .unary op operand _ =>
-    ∃ a, ExprTyped Γ operand a ∧
-      unaryResult op a = some sort
+    operand.type?.elim False fun a => ExprTyped Γ operand a ∧
+      UnaryTyped op a sort
   | .binary op left right _ =>
-    ∃ a, ExprTyped Γ left a ∧
-      ∃ b, ExprTyped Γ right b ∧
-        binaryResult op a b = some sort
+    left.type?.elim False fun a => ExprTyped Γ left a ∧
+      right.type?.elim False fun b => ExprTyped Γ right b ∧
+        BinaryTyped op a b sort
   | .ternary op x y z _ =>
-    ∃ a, ExprTyped Γ x a ∧
-      ∃ b, ExprTyped Γ y b ∧
-        ∃ c, ExprTyped Γ z c ∧
-          ternaryResult op a b c = some sort
+    x.type?.elim False fun a => ExprTyped Γ x a ∧
+      y.type?.elim False fun b => ExprTyped Γ y b ∧
+        z.type?.elim False fun c => ExprTyped Γ z c ∧
+          TernaryTyped op a b c sort
   | .seqLiteral element values _ =>
     sort = .sequence element ∧ ExprsTyped Γ values element
   | .conditional guard yes no _ =>
@@ -219,8 +226,8 @@ def ExprTyped (Γ : ExprScope) (expr : Expr) (sort : TypeExpr) : Prop :=
         constant = name ∧ result = sort
       | _ => False
   | .apply function argument _ =>
-    ∃ input, ExprTyped Γ function (.arrow input sort) ∧
-      ExprTyped Γ argument input
+    argument.type?.elim False fun input =>
+      ExprTyped Γ argument input ∧ ExprTyped Γ function (.arrow input sort)
 termination_by structural expr
 
 def ArmsTyped (Γ : ExprScope) (arms : List (Pattern × Expr))
@@ -244,7 +251,7 @@ termination_by structural values
 def TriggerTyped (Γ : ExprScope) (terms : List Expr) : Prop :=
   match terms with
   | [] => True
-  | x :: xs => (∃ t, ExprTyped Γ x t) ∧
+  | x :: xs => (x.type?.elim False (ExprTyped Γ x)) ∧
       TriggerTyped Γ xs
 termination_by structural terms
 
@@ -330,6 +337,12 @@ structure ProcedureWellFormed (program : Program) (procedure : Procedure) : Prop
   body : ∃ statements, procedure.body = some statements ∧
     BlockTyped program (procedure.inputs ++ procedure.outputs) statements (some procedure) [procedure.name]
 
+/-- Only procedures may specify postconditions or a modifies clause. -/
+def RequiresOnly (f : AST.Function) : Prop :=
+  ∀ clause ∈ f.specs, match clause with
+    | .requires .. => True
+    | _ => False
+
 /-- Executable definitions must type-check. Other declarations can be present
 without an interpretation in the executable fragment. -/
 def CommandTyped (program : Program) (earlier : List Command) : Command → Prop
@@ -346,7 +359,8 @@ def CommandTyped (program : Program) (earlier : List Command) : Command → Prop
         (∀ clause ∈ function.specs, match clause with
           | .requires condition .. => ExprTyped Γ condition .bool
           | _ => False)
-    | _, _ => True
+    | _, _ => RequiresOnly function
+  | .recursiveFunctions fs _ => ∀ f ∈ fs, RequiresOnly f
   | .constant _ sort (some value) _ _ => ExprTyped { commands := earlier } value sort
   | .block .. => False
   | _ => True

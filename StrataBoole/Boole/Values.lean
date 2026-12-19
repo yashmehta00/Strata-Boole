@@ -39,6 +39,8 @@ instance : LawfulBEq ValueType where
   eq_of_beq := by intro a b h; exact of_decide_eq_true h
   rfl := by intro a; exact decide_eq_true rfl
 
+/-- Failures reported by Boole execution, including defensive checks on
+externally supplied states and the legacy evaluator's unsupported cases. -/
 inductive RuntimeError where
   | undefinedVariable (reference : Variable)
   | duplicateLocal (name : String)
@@ -54,6 +56,9 @@ inductive RuntimeError where
   | functionPrecondition (function : String)
   deriving Repr
 
+/-- Outcome of running a computation whose successful value has type α. -/
+abbrev RuntimeResult (α : Type) := Except RuntimeError α
+
 /-- The Lean type of mathematical values denoted by each Boole type. -/
 @[expose, reducible] def ValueType.Carrier : ValueType → Type
   | .bool => Bool
@@ -64,7 +69,7 @@ inductive RuntimeError where
   | .regex => String → Prop
   | .bitvec width => BitVec width
   -- Applying a closure can fail even when constructing it succeeded.
-  | .arrow domain range => domain.Carrier → Except RuntimeError range.Carrier
+  | .arrow domain range => domain.Carrier → RuntimeResult range.Carrier
   | .map key value => key.Carrier → value.Carrier
   | .sequence element => List element.Carrier
   | .set element => element.Carrier → Prop

@@ -4,7 +4,7 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 -/
 module
 
-public import StrataBoole.Boole.Typing
+public import StrataBoole.Boole.FrontendDraft.OperatorTypes
 
 /-! Draft name resolution and expression type inference for the DDM adapter.
 The adapter already decodes indexed references and assignment targets.
